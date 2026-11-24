@@ -65,6 +65,27 @@ Platform-specific failure modes and the recovery runbook are recorded in
 The latest source audit, hardening changes, and validation limits are recorded in
 [Hardening Review](docs/HARDENING-REVIEW-2026-09-25.md).
 
+The top bar reads the weekly Gemini quota from Antigravity CLI's status line.
+To connect the two, add this block to `~/.gemini/antigravity-cli/settings.json`
+and run `/usage` in Antigravity CLI.
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "dotnet \"%LOCALAPPDATA%\\MacMakeover\\bin\\MacMakeover.MenuBar.dll\" --record-agy-usage",
+    "stack_with_default": true
+  }
+}
+```
+
+The bar reads the saved percentage and reset time on its next refresh. A tilde
+marks a reading older than five minutes. The reading expires at the quota reset.
+Antigravity only runs when opened separately.
+
+See the [24 November provider usage incident](docs/AI-USAGE-INCIDENT-2026-11-24.md)
+for the causes and verification.
+
 ## Install Or Upgrade
 
 Open a normal interactive PowerShell session in this repository. Do not start it as

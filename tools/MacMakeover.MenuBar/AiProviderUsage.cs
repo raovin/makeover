@@ -40,15 +40,16 @@ internal sealed record AiProviderUsageSnapshot(
 {
     public static AiProviderUsageSnapshot Empty { get; } = new(
         AiProviderUsageValue.Unavailable("No fresh Codex allowance data"),
-        AiProviderUsageValue.Unavailable("Claude Code has no supported noninteractive allowance source"),
+        AiProviderUsageValue.Unavailable("Awaiting Claude allowance data"),
         AiProviderUsageValue.Unavailable("No fresh Grok allowance data"),
-        AiProviderUsageValue.Unavailable("No fresh Gemini allowance data"));
+        AiProviderUsageValue.Unavailable(GeminiUsageReader.UnavailableReason));
 }
 
 internal readonly record struct ProviderUsageSample(
     int UsedPercent,
     DateTimeOffset? WindowResetAtUtc,
-    long WindowDurationMinutes);
+    long WindowDurationMinutes,
+    DateTimeOffset? ObservedAtUtc = null);
 
 internal sealed record ProviderUsageReadResult(
     bool HasSample,
@@ -85,6 +86,9 @@ internal static class ProviderExecutableLocator
         directories.Add(Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             "npm"));
+        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        directories.Add(Path.Combine(userProfile, ".local", "bin"));
+        directories.Add(Path.Combine(userProfile, ".grok", "bin"));
         directories.Add(Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "agy",
@@ -195,14 +199,14 @@ internal static class AiProviderUsagePolicy
             resetAt > nowUtc)
         {
             var sample = result.Sample;
-            return new(
+            return ExpireIfNeeded(new(
                 true,
                 ClampUsedPercent(sample.UsedPercent),
                 resetAt,
                 string.Empty,
-                nowUtc,
+                sample.ObservedAtUtc ?? nowUtc,
                 0,
-                false);
+                false), nowUtc);
         }
 
         var reason = string.IsNullOrWhiteSpace(result.Reason) ? fallbackReason : result.Reason;
@@ -570,11 +574,6 @@ internal static class GrokUsageParser
                 result.ValueKind != JsonValueKind.Object ||
                 !result.TryGetProperty("config", out var config) ||
                 config.ValueKind != JsonValueKind.Object ||
-                !config.TryGetProperty("creditUsagePercent", out var usage) ||
-                usage.ValueKind != JsonValueKind.Number ||
-                !usage.TryGetDouble(out var usagePercent) ||
-                double.IsNaN(usagePercent) ||
-                double.IsInfinity(usagePercent) ||
                 !config.TryGetProperty("currentPeriod", out var period) ||
                 period.ValueKind != JsonValueKind.Object ||
                 !period.TryGetProperty("type", out var periodType) ||
@@ -591,6 +590,15 @@ internal static class GrokUsageParser
             {
                 return false;
             }
+
+            // Grok's protobuf JSON omits numeric scalars at their default (zero).
+            // Require the live weekly period above before accepting that default.
+            var usagePercent = 0D;
+            if (config.TryGetProperty("creditUsagePercent", out var usage) &&
+                (usage.ValueKind != JsonValueKind.Number ||
+                 !usage.TryGetDouble(out usagePercent) ||
+                 double.IsNaN(usagePercent) || double.IsInfinity(usagePercent)))
+                return false;
 
             sample = new(
                 AiProviderUsagePolicy.ClampUsedPercent((int)Math.Floor(usagePercent)),
@@ -644,7 +652,7 @@ internal sealed class GrokUsageReader : IProviderUsageReader
 
         // The agent owns its authenticated session. Drain diagnostics without
         // retaining or logging credential-adjacent output.
-        _ = process.StandardError.ReadToEndAsync();
+        _ = process.StandardError.BaseStream.CopyToAsync(Stream.Null);
         try
         {
             await SendAsync(process, InitializeRequest, cancellationToken).ConfigureAwait(false);
@@ -669,6 +677,8 @@ internal sealed class GrokUsageReader : IProviderUsageReader
                     return ProviderUsageReadResult.Unavailable(
                         "Grok agent did not return weekly allowance data");
                 }
+                if (IsSuccessfulBillingResponse(line))
+                    return ProviderUsageReadResult.Unavailable("Grok returned no fresh weekly allowance");
             }
 
             return ProviderUsageReadResult.Unavailable(
@@ -775,6 +785,17 @@ internal sealed class GrokUsageReader : IProviderUsageReader
         }
     }
 
+    private static bool IsSuccessfulBillingResponse(string json)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            return GrokUsageParser.IsResponse(document.RootElement, 2) &&
+                   document.RootElement.TryGetProperty("result", out _);
+        }
+        catch (JsonException) { return false; }
+    }
+
     private static async Task SendAsync(
         Process process,
         string message,
@@ -788,54 +809,47 @@ internal sealed class GrokUsageReader : IProviderUsageReader
 
 internal sealed class ClaudeUsageReader : IProviderUsageReader
 {
+    private const string ExpiredLoginReason = "Claude Code login expired; run claude auth login";
+    private static readonly HttpClient UsageClient = new();
+
     public async Task<ProviderUsageReadResult> ReadAsync(CancellationToken cancellationToken)
     {
-        var executable = ProviderExecutableLocator.Find("claude.cmd") ??
-                         ProviderExecutableLocator.Find("claude.ps1") ??
-                         ProviderExecutableLocator.Find("claude.exe");
-        if (executable is null)
-        {
-            return ProviderUsageReadResult.Unavailable(
-                "Claude Code CLI not found; install Claude Code and sign in");
-        }
-
-        using var process = new Process { StartInfo = BuildStartInfo(executable) };
+        // /usage is interactive and the installed CLI rejects --ax-screen-reader.
+        // Query the same OAuth usage endpoint used by Claude Code, without a turn.
         try
         {
-            if (!process.Start())
+            var configDirectory = Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR");
+            if (string.IsNullOrWhiteSpace(configDirectory))
+                configDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".claude");
+            configDirectory = Path.GetFullPath(configDirectory);
+            var credentialsPath = Path.Combine(configDirectory, ".credentials.json");
+            if (!File.Exists(credentialsPath))
+                return ProviderUsageReadResult.Unavailable("Sign in to Claude Code to show usage");
+
+            var (accessToken, expired) = await ReadCredentialsAsync(credentialsPath, cancellationToken).ConfigureAwait(false);
+            if (expired)
             {
-                return ProviderUsageReadResult.Unavailable("Claude Code CLI could not start");
+                // Claude Code owns refresh and writes the updated credentials itself.
+                await RefreshLoginAsync(configDirectory, cancellationToken).ConfigureAwait(false);
+                (accessToken, expired) = await ReadCredentialsAsync(credentialsPath, cancellationToken).ConfigureAwait(false);
+                if (expired)
+                    return ProviderUsageReadResult.Unavailable(ExpiredLoginReason);
             }
-        }
-        catch
-        {
-            return ProviderUsageReadResult.Unavailable("Claude Code CLI could not start");
-        }
+            if (string.IsNullOrWhiteSpace(accessToken))
+                return ProviderUsageReadResult.Unavailable("Sign in to Claude Code to show usage");
 
-        // Drain diagnostics without retaining or logging credential-adjacent output.
-        _ = process.StandardError.ReadToEndAsync(cancellationToken);
-        try
-        {
-            await SendAsync(process, "/usage", cancellationToken).ConfigureAwait(false);
-            await SendAsync(process, "/exit", cancellationToken).ConfigureAwait(false);
-            process.StandardInput.Close();
-
-            var stdout = await process.StandardOutput
-                .ReadToEndAsync(cancellationToken)
-                .ConfigureAwait(false);
-            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
-            if (process.ExitCode != 0)
-            {
-                return ProviderUsageReadResult.Unavailable("Claude Code CLI did not return allowance data");
-            }
-
-            return ClaudeUsageParser.TryParseWeeklySample(
-                stdout,
-                DateTimeOffset.UtcNow,
-                out var sample)
+            using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.anthropic.com/api/oauth/usage");
+            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", accessToken);
+            request.Headers.Add("anthropic-beta", "oauth-2025-04-20");
+            using var response = await UsageClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                return ProviderUsageReadResult.Unavailable(ExpiredLoginReason);
+            if (!response.IsSuccessStatusCode)
+                return ProviderUsageReadResult.Unavailable("Claude usage service is unavailable");
+            var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            return ClaudeUsageParser.TryParseWeeklyJson(json, DateTimeOffset.UtcNow, out var sample)
                 ? ProviderUsageReadResult.Fresh(sample)
-                : ProviderUsageReadResult.Unavailable(
-                    "Claude Code CLI did not return a fresh weekly allowance");
+                : ProviderUsageReadResult.Unavailable("Claude returned no fresh weekly allowance");
         }
         catch (OperationCanceledException)
         {
@@ -845,77 +859,92 @@ internal sealed class ClaudeUsageReader : IProviderUsageReader
         {
             return ProviderUsageReadResult.Unavailable("Claude allowance request failed");
         }
-        finally
-        {
-            try { process.StandardInput.Close(); } catch { }
-            try
-            {
-                if (!process.HasExited) process.Kill(entireProcessTree: true);
-            }
-            catch { }
-            try { process.WaitForExit(1000); } catch { }
-        }
     }
 
-    internal static ProcessStartInfo BuildStartInfo(string executablePath)
+    private static async Task<(string? AccessToken, bool Expired)> ReadCredentialsAsync(
+        string path, CancellationToken cancellationToken)
     {
-        var extension = Path.GetExtension(executablePath);
+        using var credentials = JsonDocument.Parse(
+            await File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false));
+        if (!credentials.RootElement.TryGetProperty("claudeAiOauth", out var oauth) ||
+            oauth.ValueKind != JsonValueKind.Object)
+            return (null, false);
+
+        var token = oauth.TryGetProperty("accessToken", out var accessToken) &&
+                    accessToken.ValueKind == JsonValueKind.String ? accessToken.GetString() : null;
+        var expired = oauth.TryGetProperty("expiresAt", out var expiry) &&
+                      expiry.ValueKind == JsonValueKind.Number && expiry.TryGetInt64(out var milliseconds) &&
+                      milliseconds <= DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        return (token, expired);
+    }
+
+    private static async Task RefreshLoginAsync(string configDirectory, CancellationToken cancellationToken)
+    {
+        var executable = ProviderExecutableLocator.Find("claude.exe") ?? ProviderExecutableLocator.Find("claude.cmd");
+        if (executable is null) return;
         var startInfo = new ProcessStartInfo
         {
+            FileName = executable,
+            Arguments = "auth status --json",
+            WorkingDirectory = Path.GetTempPath(),
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            // Claude Code emits UTF-8; the /usage summary separates fields with the
-            // middle dot "·" (0xC2 0xB7). Without an explicit encoding the child
-            // stream is decoded with this console-less process' default codepage
-            // (ANSI/Latin-1), which splits "·" into "Â·" and defeats weekly parsing.
-            StandardOutputEncoding = new System.Text.UTF8Encoding(false),
-            StandardInputEncoding = new System.Text.UTF8Encoding(false),
-            WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            RedirectStandardError = true
         };
-
-        if (extension.Equals(".cmd", StringComparison.OrdinalIgnoreCase) ||
-            extension.Equals(".bat", StringComparison.OrdinalIgnoreCase))
+        startInfo.Environment["CLAUDE_CONFIG_DIR"] = configDirectory;
+        if (Path.GetExtension(executable).Equals(".cmd", StringComparison.OrdinalIgnoreCase))
         {
             startInfo.FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
-            startInfo.Arguments = $"/d /s /c \"\"{executablePath}\" --ax-screen-reader\"";
-        }
-        else if (extension.Equals(".ps1", StringComparison.OrdinalIgnoreCase))
-        {
-            startInfo.FileName = "pwsh.exe";
-            startInfo.ArgumentList.Add("-NoLogo");
-            startInfo.ArgumentList.Add("-NoProfile");
-            startInfo.ArgumentList.Add("-NonInteractive");
-            startInfo.ArgumentList.Add("-ExecutionPolicy");
-            startInfo.ArgumentList.Add("Bypass");
-            startInfo.ArgumentList.Add("-File");
-            startInfo.ArgumentList.Add(executablePath);
-            startInfo.ArgumentList.Add("--ax-screen-reader");
-        }
-        else
-        {
-            startInfo.FileName = executablePath;
-            startInfo.ArgumentList.Add("--ax-screen-reader");
+            startInfo.Arguments = $"/d /s /c \"\"{executable}\" auth status --json\"";
         }
 
-        return startInfo;
-    }
-
-    private static async Task SendAsync(
-        Process process,
-        string command,
-        CancellationToken cancellationToken)
-    {
-        await process.StandardInput.WriteLineAsync(command).ConfigureAwait(false);
-        await process.StandardInput.FlushAsync(cancellationToken).ConfigureAwait(false);
+        using var process = Process.Start(startInfo);
+        if (process is null) return;
+        try
+        {
+            process.StandardInput.Close();
+            await Task.WhenAll(
+                process.StandardOutput.BaseStream.CopyToAsync(Stream.Null, cancellationToken),
+                process.StandardError.BaseStream.CopyToAsync(Stream.Null, cancellationToken),
+                process.WaitForExitAsync(cancellationToken)).ConfigureAwait(false);
+        }
+        finally
+        {
+            try
+            {
+                if (!process.HasExited) process.Kill(entireProcessTree: true);
+            }
+            catch (InvalidOperationException) { }
+        }
     }
 }
 
 internal static class ClaudeUsageParser
 {
     private const string WeeklyPrefix = "Current week (all models):";
+
+    internal static bool TryParseWeeklyJson(string json, DateTimeOffset nowUtc, out ProviderUsageSample sample)
+    {
+        sample = default;
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            if (!document.RootElement.TryGetProperty("seven_day", out var weekly) ||
+                weekly.ValueKind != JsonValueKind.Object ||
+                !weekly.TryGetProperty("utilization", out var utilization) ||
+                !utilization.TryGetDouble(out var used) || !double.IsFinite(used) || used is < 0 or > 100 ||
+                !weekly.TryGetProperty("resets_at", out var reset) || reset.ValueKind != JsonValueKind.String ||
+                !DateTimeOffset.TryParse(reset.GetString(), CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal, out var resetAt) || resetAt <= nowUtc)
+                return false;
+            sample = new((int)Math.Floor(used), resetAt.ToUniversalTime(), AiProviderUsagePolicy.WeeklyWindowMinutes);
+            return true;
+        }
+        catch (JsonException) { return false; }
+        catch (InvalidOperationException) { return false; }
+    }
 
     internal static bool TryParseWeeklySample(
         string output,
@@ -1089,99 +1118,88 @@ internal static class ClaudeUsageParser
     }
 }
 
-internal static class GeminiUsageParser
-{
-    internal static bool TryParseWeeklySample(
-        string json,
-        DateTimeOffset nowUtc,
-        out ProviderUsageSample sample)
-    {
-        sample = default;
-        try
-        {
-            using var document = JsonDocument.Parse(json);
-            var root = document.RootElement;
-            if (!root.TryGetProperty("status", out var status) ||
-                status.ValueKind != JsonValueKind.String ||
-                !string.Equals(status.GetString(), "SUCCESS", StringComparison.Ordinal) ||
-                !root.TryGetProperty("command", out var command) ||
-                command.ValueKind != JsonValueKind.Object ||
-                !command.TryGetProperty("name", out var commandName) ||
-                commandName.ValueKind != JsonValueKind.String ||
-                !string.Equals(commandName.GetString(), "usage", StringComparison.Ordinal) ||
-                !command.TryGetProperty("data", out var data) ||
-                data.ValueKind != JsonValueKind.Object ||
-                !data.TryGetProperty("groups", out var groups) ||
-                groups.ValueKind != JsonValueKind.Array)
-            {
-                return false;
-            }
-
-            foreach (var group in groups.EnumerateArray())
-            {
-                if (group.ValueKind != JsonValueKind.Object ||
-                    !group.TryGetProperty("name", out var groupName) ||
-                    groupName.ValueKind != JsonValueKind.String ||
-                    !string.Equals(groupName.GetString(), "Gemini Models", StringComparison.Ordinal) ||
-                    !group.TryGetProperty("buckets", out var buckets) ||
-                    buckets.ValueKind != JsonValueKind.Array)
-                {
-                    continue;
-                }
-
-                foreach (var bucket in buckets.EnumerateArray())
-                {
-                    if (bucket.ValueKind != JsonValueKind.Object ||
-                        !bucket.TryGetProperty("window", out var window) ||
-                        window.ValueKind != JsonValueKind.String ||
-                        !string.Equals(window.GetString(), "weekly", StringComparison.Ordinal) ||
-                        !bucket.TryGetProperty("remaining_fraction", out var remaining) ||
-                        remaining.ValueKind != JsonValueKind.Number ||
-                        !remaining.TryGetDouble(out var remainingFraction) ||
-                        double.IsNaN(remainingFraction) ||
-                        double.IsInfinity(remainingFraction) ||
-                        !bucket.TryGetProperty("reset_time", out var reset) ||
-                        reset.ValueKind != JsonValueKind.String ||
-                        !DateTimeOffset.TryParse(
-                            reset.GetString(),
-                            CultureInfo.InvariantCulture,
-                            DateTimeStyles.AllowWhiteSpaces | DateTimeStyles.AssumeUniversal,
-                            out var resetAtUtc) ||
-                        resetAtUtc <= nowUtc)
-                    {
-                        continue;
-                    }
-
-                    var remainingPercent = Math.Clamp(
-                        (int)Math.Floor(remainingFraction * 100D),
-                        0,
-                        100);
-                    sample = new(
-                        100 - remainingPercent,
-                        resetAtUtc.ToUniversalTime(),
-                        AiProviderUsagePolicy.WeeklyWindowMinutes);
-                    return true;
-                }
-            }
-
-            return false;
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-    }
-}
-
 internal sealed class GeminiUsageReader : IProviderUsageReader
 {
-    public Task<ProviderUsageReadResult> ReadAsync(CancellationToken cancellationToken)
+    internal const string UnavailableReason =
+        "Open Antigravity CLI and run /usage to update the top bar";
+
+    private static string CachePath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "MacMakeover", "config", "agy-usage.json");
+
+    // Antigravity's status line sends quota data while the user is running the CLI.
+    // The bar only reads the saved sample, even when the CLI needs authentication.
+    public async Task<ProviderUsageReadResult> ReadAsync(CancellationToken cancellationToken)
     {
-        // AGY /usage can initiate browser authentication even in print mode.
-        // Background polling must not start interactive sign-in flows.
-        return Task.FromResult(ProviderUsageReadResult.Unavailable(
-            "Automatic Gemini quota checks disabled to prevent browser sign-in tabs"));
+        try
+        {
+            await using var file = new FileStream(CachePath, FileMode.Open, FileAccess.Read,
+                FileShare.Read | FileShare.Delete, 4096, FileOptions.Asynchronous);
+            var sample = await JsonSerializer.DeserializeAsync<ProviderUsageSample>(file,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            return IsCurrentSample(sample, DateTimeOffset.UtcNow)
+                ? ProviderUsageReadResult.Fresh(sample)
+                : ProviderUsageReadResult.Unavailable(UnavailableReason);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or OperationCanceledException)
+        {
+            return ProviderUsageReadResult.Unavailable(UnavailableReason);
+        }
     }
+
+    internal static void RecordStatusLine(Stream input)
+    {
+        try
+        {
+            using var payload = JsonDocument.Parse(input);
+            if (!TryParseStatusLine(payload.RootElement, DateTimeOffset.UtcNow, out var sample))
+                return;
+
+            var path = CachePath;
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var staged = path + "." + Guid.NewGuid().ToString("N");
+            try
+            {
+                File.WriteAllText(staged, JsonSerializer.Serialize(sample));
+                File.Move(staged, path, overwrite: true);
+            }
+            finally
+            {
+                File.Delete(staged);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { }
+    }
+
+    internal static bool TryParseStatusLine(JsonElement root, DateTimeOffset nowUtc, out ProviderUsageSample sample)
+    {
+        sample = default;
+        if (root.ValueKind != JsonValueKind.Object ||
+            !root.TryGetProperty("product", out var product) || product.ValueKind != JsonValueKind.String ||
+            !product.ValueEquals("antigravity") ||
+            !root.TryGetProperty("quota", out var quota) || quota.ValueKind != JsonValueKind.Object ||
+            !quota.TryGetProperty("gemini-weekly", out var weekly) || weekly.ValueKind != JsonValueKind.Object ||
+            (weekly.TryGetProperty("disabled", out var disabled) && disabled.ValueKind != JsonValueKind.False) ||
+            !weekly.TryGetProperty("remaining_fraction", out var remaining) ||
+            remaining.ValueKind != JsonValueKind.Number || !remaining.TryGetDouble(out var fraction) ||
+            !double.IsFinite(fraction) || fraction is < 0 or > 1 ||
+            !weekly.TryGetProperty("reset_time", out var reset) || reset.ValueKind != JsonValueKind.String ||
+            !DateTimeOffset.TryParse(reset.GetString(), CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal, out var resetAt) || resetAt <= nowUtc)
+        {
+            return false;
+        }
+
+        sample = new(100 - (int)Math.Floor(fraction * 100D), resetAt.ToUniversalTime(),
+            AiProviderUsagePolicy.WeeklyWindowMinutes, nowUtc);
+        return true;
+    }
+
+    private static bool IsCurrentSample(ProviderUsageSample sample, DateTimeOffset nowUtc) =>
+        sample.UsedPercent is >= 0 and <= 100 &&
+        AiProviderUsagePolicy.IsWeeklyWindow(sample.WindowDurationMinutes) &&
+        sample.WindowResetAtUtc > nowUtc &&
+        sample.ObservedAtUtc is { } observedAt && observedAt <= nowUtc;
 }
 
 internal sealed class AiProviderUsageCoordinator : IDisposable

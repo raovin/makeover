@@ -27,6 +27,9 @@ Read first:
 - Keep `Alt+Space` on Command Palette / PowerToys Run.
 - One top-bar control opens one intended surface. Network and Bluetooth remain
   independent; telemetry remains informational.
+- Never invoke AGY from background telemetry or automatic diagnostics. Its
+  headless usage command can still open browser authentication. Read the quota
+  saved by the status line in the user's Antigravity CLI session.
 - Preserve Explorer's native taskbar pin state and window lifecycle; keep native
   taskbar behavior available when the custom Dock exits.
 - Visual changes require real desktop captures in restored and maximized states.

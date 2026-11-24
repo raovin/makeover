@@ -73,6 +73,16 @@ foreach ($userScript in @('Prepare-NativeShellUserProfile.ps1', 'Complete-Native
   }
 }
 
+$aiProviderUsageSource = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\MacMakeover.MenuBar\AiProviderUsage.cs') -Raw
+$geminiReaderSource = [regex]::Match(
+  $aiProviderUsageSource,
+  'internal sealed class GeminiUsageReader[\s\S]*?(?=internal sealed class AiProviderUsageCoordinator)'
+).Value
+if ([string]::IsNullOrWhiteSpace($geminiReaderSource) -or
+    $geminiReaderSource -match '\bProcess\b|ProviderExecutableLocator|BuildStartInfo' -or
+    $geminiReaderSource -notmatch 'UnavailableReason') {
+  $failures.Add('Automatic Gemini usage refresh must remain passive and must never launch AGY or a browser sign-in flow.')
+}
 $menuBarSource = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\MacMakeover.MenuBar\MenuBarForm.cs') -Raw
 $menuBarProgramSource = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\MacMakeover.MenuBar\Program.cs') -Raw
 $systemStateSource = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\MacMakeover.MenuBar\SystemState.cs') -Raw

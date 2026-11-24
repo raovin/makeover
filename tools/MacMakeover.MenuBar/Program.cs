@@ -15,6 +15,30 @@ internal static class Program
         var previewAll = args.Any(arg => arg.Equals("--preview-all", StringComparison.OrdinalIgnoreCase));
         var previewPower = args.FirstOrDefault(arg => arg.StartsWith("--preview-power=", StringComparison.OrdinalIgnoreCase))?
             .Split('=', 2)[1];
+        if (args.Length == 1 && args[0].Equals("--record-agy-usage", StringComparison.OrdinalIgnoreCase))
+        {
+            using var input = Console.OpenStandardInput();
+            GeminiUsageReader.RecordStatusLine(input);
+            return;
+        }
+        if (args.Length >= 2 && args[0].Equals("--snapshot-usage", StringComparison.OrdinalIgnoreCase))
+        {
+            var readers = new IProviderUsageReader[]
+            {
+                new CodexUsageReader(), new ClaudeUsageReader(), new GrokUsageReader(), new GeminiUsageReader()
+            };
+            var results = new List<ProviderUsageReadResult>();
+            foreach (var reader in readers)
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(AiProviderUsagePolicy.RefreshTimeoutSeconds));
+                results.Add(reader.ReadAsync(timeout.Token).GetAwaiter().GetResult());
+            }
+            File.WriteAllText(args[1], JsonSerializer.Serialize(
+                AiProviderUsagePolicy.ApplyResults(AiProviderUsageSnapshot.Empty,
+                    results[0], results[1], results[2], results[3], DateTimeOffset.UtcNow),
+                new JsonSerializerOptions { WriteIndented = true }));
+            return;
+        }
         if (args.Length >= 2 && args[0].Equals("--snapshot-tray", StringComparison.OrdinalIgnoreCase))
         {
             File.WriteAllText(args[1], JsonSerializer.Serialize(
@@ -1062,8 +1086,8 @@ internal static class Program
         }
         // Regression: the live MenuBar rendered "—" because Claude Code's UTF-8 middle
         // dot (0xC2 0xB7) was decoded with the console-less process' default codepage
-        // and arrived as "Â·". Parsing must tolerate that byte sequence, and the reader
-        // must pin UTF-8 on the child streams so the mis-decode never happens.
+        // and arrived as "Â·". Keep accepting historical text samples as well as
+        // the OAuth JSON used by the current reader.
         if (!ClaudeUsageParser.TryParseWeeklySample(
                 "Current week (all models): 33% used Â· resets Aug 17, 6:59am (Europe/London)",
                 now,
@@ -1073,16 +1097,13 @@ internal static class Program
         {
             return false;
         }
-        foreach (var claudeProbe in new[] { "claude.cmd", "claude.ps1", "claude.exe" })
-        {
-            var claudeStartInfo = ClaudeUsageReader.BuildStartInfo(claudeProbe);
-            if (claudeStartInfo.StandardOutputEncoding?.CodePage != 65001 ||
-                claudeStartInfo.StandardInputEncoding?.CodePage != 65001)
-            {
-                return false;
-            }
-        }
-
+        var claudeJson = """{"seven_day":{"utilization":33.9,"resets_at":"2026-08-17T05:59:00Z"}}""";
+        if (!ClaudeUsageParser.TryParseWeeklyJson(claudeJson, now, out var oauthSample) ||
+            oauthSample.UsedPercent != 33 || oauthSample.WindowResetAtUtc != mojibakeSample.WindowResetAtUtc ||
+            ClaudeUsageParser.TryParseWeeklyJson(claudeJson.Replace("33.9", "null"), now, out _) ||
+            ClaudeUsageParser.TryParseWeeklyJson(claudeJson, now.AddDays(7), out _) ||
+            ClaudeUsageParser.TryParseWeeklyJson("{}", now, out _))
+            return false;
         var grokResponse = """
             {
               "jsonrpc": "2.0",
@@ -1113,6 +1134,12 @@ internal static class Program
         {
             return false;
         }
+        if (!GrokUsageParser.TryParseWeeklySample(
+                grokResponse.Replace("\"creditUsagePercent\": 36.9,", ""), now, out var zeroUsage) ||
+            zeroUsage.UsedPercent != 0 ||
+            GrokUsageParser.TryParseWeeklySample("{\"id\":2,\"result\":{\"config\":{}}}", now, out _) ||
+            GrokUsageParser.TryParseWeeklySample(grokResponse.Replace("36.9", "null"), now, out _))
+            return false;
         if (GrokUsageParser.TryParseWeeklySample(
                 grokResponse.Replace("2026-08-18T13:45:00Z", "2026-08-13T11:59:00Z"),
                 now,
@@ -1123,49 +1150,33 @@ internal static class Program
 
         var geminiResponse = """
             {
-              "status": "SUCCESS",
-              "command": {
-                "name": "usage",
-                "data": {
-                  "groups": [
-                    {
-                      "name": "Gemini Models",
-                      "buckets": [
-                        {
-                          "id": "gemini-weekly",
-                          "window": "weekly",
-                          "remaining_fraction": 0.9142135977745056,
-                          "reset_time": "2026-08-18T09:03:01Z"
-                        },
-                        {
-                          "id": "gemini-5h",
-                          "window": "5h",
-                          "remaining_fraction": 0.98,
-                          "reset_time": "2026-08-13T14:54:00Z"
-                        }
-                      ]
-                    }
-                  ]
+              "product": "antigravity",
+              "quota": {
+                "gemini-weekly": {
+                  "remaining_fraction": 0.9142135977745056,
+                  "reset_time": "2026-08-18T09:03:01Z",
+                  "disabled": false
                 }
               }
             }
             """;
-        if (!GeminiUsageParser.TryParseWeeklySample(geminiResponse, now, out var geminiSample) ||
+        using var geminiStatus = JsonDocument.Parse(geminiResponse);
+        if (!GeminiUsageReader.TryParseStatusLine(geminiStatus.RootElement, now, out var geminiSample) ||
             geminiSample.UsedPercent != 9 ||
-            new AiProviderUsageValue(
-                true,
-                geminiSample.UsedPercent,
-                geminiSample.WindowResetAtUtc,
-                string.Empty).RenderedText != "9%" ||
+            geminiSample.ObservedAtUtc != now ||
             geminiSample.WindowDurationMinutes != AiProviderUsagePolicy.WeeklyWindowMinutes ||
-            geminiSample.WindowResetAtUtc != new DateTimeOffset(2026, 8, 18, 9, 3, 1, TimeSpan.Zero))
+            geminiSample.WindowResetAtUtc != new DateTimeOffset(2026, 8, 18, 9, 3, 1, TimeSpan.Zero) ||
+            GeminiUsageReader.TryParseStatusLine(geminiStatus.RootElement, now.AddDays(7), out _))
         {
             return false;
         }
-        if (GeminiUsageParser.TryParseWeeklySample(
-                geminiResponse.Replace("Gemini Models", "Claude and GPT models"),
-                now,
-                out _))
+        using var otherBucket = JsonDocument.Parse(geminiResponse.Replace("gemini-weekly", "gemini-5h"));
+        using var disabledBucket = JsonDocument.Parse(geminiResponse.Replace("false", "true"));
+        var staleGemini = AiProviderUsagePolicy.ApplyResult(AiProviderUsageSnapshot.Empty.Gemini,
+            ProviderUsageReadResult.Fresh(geminiSample), now.AddMinutes(5), "unavailable");
+        if (GeminiUsageReader.TryParseStatusLine(otherBucket.RootElement, now, out _) ||
+            GeminiUsageReader.TryParseStatusLine(disabledBucket.RootElement, now, out _) ||
+            staleGemini.RenderedText != "~9%" || staleGemini.LastUpdatedAtUtc != now)
         {
             return false;
         }
