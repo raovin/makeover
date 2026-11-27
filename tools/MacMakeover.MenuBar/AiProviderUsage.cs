@@ -65,6 +65,7 @@ internal sealed record ProviderUsageReadResult(
 
 internal interface IProviderUsageReader
 {
+    int ReadTimeoutSeconds => AiProviderUsagePolicy.RefreshTimeoutSeconds;
     Task<ProviderUsageReadResult> ReadAsync(CancellationToken cancellationToken);
 }
 
@@ -391,7 +392,7 @@ internal sealed class CodexUsageReader : IProviderUsageReader
 
         // Drain stderr without retaining or logging it. Provider errors can contain
         // headers or other credential-adjacent material.
-        _ = process.StandardError.ReadToEndAsync();
+        _ = process.StandardError.BaseStream.CopyToAsync(Stream.Null);
         try
         {
             await SendAsync(process, InitializeRequest, cancellationToken).ConfigureAwait(false);
@@ -416,7 +417,7 @@ internal sealed class CodexUsageReader : IProviderUsageReader
                     return ProviderUsageReadResult.Fresh(sample);
                 }
 
-                if (IsRateLimitError(line))
+                if (IsCompletedRateLimitResponse(line))
                 {
                     return ProviderUsageReadResult.Unavailable(
                         "Codex app-server did not return allowance data");
@@ -482,7 +483,7 @@ internal sealed class CodexUsageReader : IProviderUsageReader
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
-            WorkingDirectory = Environment.CurrentDirectory
+            WorkingDirectory = Path.GetTempPath()
         };
 
         if (extension.Equals(".cmd", StringComparison.OrdinalIgnoreCase) ||
@@ -536,17 +537,18 @@ internal sealed class CodexUsageReader : IProviderUsageReader
         }
     }
 
-    private static bool IsRateLimitError(string json)
+    internal static bool IsCompletedRateLimitResponse(string json)
     {
         try
         {
             using var document = JsonDocument.Parse(json);
             var root = document.RootElement;
-            return root.TryGetProperty("id", out var id) &&
+            return root.ValueKind == JsonValueKind.Object &&
+                   root.TryGetProperty("id", out var id) &&
                    id.ValueKind == JsonValueKind.Number &&
                    id.TryGetInt32(out var requestId) &&
                    requestId == 2 &&
-                   root.TryGetProperty("error", out _);
+                   (root.TryGetProperty("error", out _) || root.TryGetProperty("result", out _));
         }
         catch (JsonException)
         {
@@ -714,7 +716,7 @@ internal sealed class GrokUsageReader : IProviderUsageReader
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
-            WorkingDirectory = Environment.CurrentDirectory
+            WorkingDirectory = Path.GetTempPath()
         };
 
         if (extension.Equals(".cmd", StringComparison.OrdinalIgnoreCase) ||
@@ -826,30 +828,11 @@ internal sealed class ClaudeUsageReader : IProviderUsageReader
             if (!File.Exists(credentialsPath))
                 return ProviderUsageReadResult.Unavailable("Sign in to Claude Code to show usage");
 
-            var (accessToken, expired) = await ReadCredentialsAsync(credentialsPath, cancellationToken).ConfigureAwait(false);
-            if (expired)
-            {
-                // Claude Code owns refresh and writes the updated credentials itself.
-                await RefreshLoginAsync(configDirectory, cancellationToken).ConfigureAwait(false);
-                (accessToken, expired) = await ReadCredentialsAsync(credentialsPath, cancellationToken).ConfigureAwait(false);
-                if (expired)
-                    return ProviderUsageReadResult.Unavailable(ExpiredLoginReason);
-            }
-            if (string.IsNullOrWhiteSpace(accessToken))
-                return ProviderUsageReadResult.Unavailable("Sign in to Claude Code to show usage");
-
-            using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.anthropic.com/api/oauth/usage");
-            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", accessToken);
-            request.Headers.Add("anthropic-beta", "oauth-2025-04-20");
-            using var response = await UsageClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
-            if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
-                return ProviderUsageReadResult.Unavailable(ExpiredLoginReason);
-            if (!response.IsSuccessStatusCode)
-                return ProviderUsageReadResult.Unavailable("Claude usage service is unavailable");
-            var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            return ClaudeUsageParser.TryParseWeeklyJson(json, DateTimeOffset.UtcNow, out var sample)
-                ? ProviderUsageReadResult.Fresh(sample)
-                : ProviderUsageReadResult.Unavailable("Claude returned no fresh weekly allowance");
+            return await ReadWithRefreshAsync(
+                () => ReadCredentialsAsync(credentialsPath, cancellationToken),
+                () => RefreshLoginAsync(configDirectory, cancellationToken),
+                (token, ct) => FetchUsageAsync(token, ct),
+                cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -878,27 +861,107 @@ internal sealed class ClaudeUsageReader : IProviderUsageReader
         return (token, expired);
     }
 
-    private static async Task RefreshLoginAsync(string configDirectory, CancellationToken cancellationToken)
+    internal static async Task<ProviderUsageReadResult> ReadWithRefreshAsync(
+        Func<Task<(string? AccessToken, bool Expired)>> readCredentials,
+        Func<Task> refreshLogin,
+        Func<string, CancellationToken, Task<(System.Net.HttpStatusCode StatusCode, string Json)>> fetchUsage,
+        CancellationToken cancellationToken)
     {
-        var executable = ProviderExecutableLocator.Find("claude.exe") ?? ProviderExecutableLocator.Find("claude.cmd");
-        if (executable is null) return;
+        var refreshed = false;
+        var (accessToken, expired) = await readCredentials().ConfigureAwait(false);
+        if (expired)
+        {
+            // Claude Code owns refresh and writes the updated credentials itself.
+            refreshed = true;
+            await refreshLogin().ConfigureAwait(false);
+            (accessToken, expired) = await readCredentials().ConfigureAwait(false);
+            if (expired)
+                return ProviderUsageReadResult.Unavailable(ExpiredLoginReason);
+        }
+        if (string.IsNullOrWhiteSpace(accessToken))
+            return ProviderUsageReadResult.Unavailable("Sign in to Claude Code to show usage");
+
+        var (statusCode, json) = await fetchUsage(accessToken, cancellationToken).ConfigureAwait(false);
+        if ((statusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden) && !refreshed)
+        {
+            await refreshLogin().ConfigureAwait(false);
+            (accessToken, expired) = await readCredentials().ConfigureAwait(false);
+            if (expired || string.IsNullOrWhiteSpace(accessToken))
+                return ProviderUsageReadResult.Unavailable(ExpiredLoginReason);
+            (statusCode, json) = await fetchUsage(accessToken, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (statusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+            return ProviderUsageReadResult.Unavailable(ExpiredLoginReason);
+        if ((int)statusCode < 200 || (int)statusCode >= 300)
+            return ProviderUsageReadResult.Unavailable("Claude usage service is unavailable");
+        return ClaudeUsageParser.TryParseWeeklyJson(json, DateTimeOffset.UtcNow, out var sample)
+            ? ProviderUsageReadResult.Fresh(sample)
+            : ProviderUsageReadResult.Unavailable("Claude returned no fresh weekly allowance");
+    }
+
+    private static async Task<(System.Net.HttpStatusCode StatusCode, string Json)> FetchUsageAsync(
+        string accessToken, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, "https://api.anthropic.com/api/oauth/usage");
+        request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", accessToken);
+        request.Headers.Add("anthropic-beta", "oauth-2025-04-20");
+        using var response = await UsageClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode) return (response.StatusCode, string.Empty);
+        var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        return (response.StatusCode, json);
+    }
+
+    internal static ProcessStartInfo BuildRefreshStartInfo(string executable, string configDirectory)
+    {
+        var extension = Path.GetExtension(executable);
         var startInfo = new ProcessStartInfo
         {
-            FileName = executable,
-            Arguments = "auth status --json",
-            WorkingDirectory = Path.GetTempPath(),
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
-            RedirectStandardError = true
+            RedirectStandardError = true,
+            WorkingDirectory = Path.GetTempPath()
         };
         startInfo.Environment["CLAUDE_CONFIG_DIR"] = configDirectory;
-        if (Path.GetExtension(executable).Equals(".cmd", StringComparison.OrdinalIgnoreCase))
+        if (extension.Equals(".cmd", StringComparison.OrdinalIgnoreCase) ||
+            extension.Equals(".bat", StringComparison.OrdinalIgnoreCase))
         {
             startInfo.FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
             startInfo.Arguments = $"/d /s /c \"\"{executable}\" auth status --json\"";
         }
+        else if (extension.Equals(".ps1", StringComparison.OrdinalIgnoreCase))
+        {
+            startInfo.FileName = "pwsh.exe";
+            startInfo.ArgumentList.Add("-NoLogo");
+            startInfo.ArgumentList.Add("-NoProfile");
+            startInfo.ArgumentList.Add("-NonInteractive");
+            startInfo.ArgumentList.Add("-ExecutionPolicy");
+            startInfo.ArgumentList.Add("Bypass");
+            startInfo.ArgumentList.Add("-File");
+            startInfo.ArgumentList.Add(executable);
+            startInfo.ArgumentList.Add("auth");
+            startInfo.ArgumentList.Add("status");
+            startInfo.ArgumentList.Add("--json");
+        }
+        else
+        {
+            startInfo.FileName = executable;
+            startInfo.ArgumentList.Add("auth");
+            startInfo.ArgumentList.Add("status");
+            startInfo.ArgumentList.Add("--json");
+        }
+        return startInfo;
+    }
+
+    private static async Task RefreshLoginAsync(string configDirectory, CancellationToken cancellationToken)
+    {
+        var executable = ProviderExecutableLocator.Find("claude.exe")
+            ?? ProviderExecutableLocator.Find("claude.cmd")
+            ?? ProviderExecutableLocator.Find("claude.ps1");
+        if (executable is null) return;
+        var startInfo = BuildRefreshStartInfo(executable, configDirectory);
 
         using var process = Process.Start(startInfo);
         if (process is null) return;
@@ -1356,7 +1419,7 @@ internal sealed class AiProviderUsageCoordinator : IDisposable
         // Caller holds a registered operation, so _lifetime is still alive here.
         if (_disposed) return;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(AiProviderUsagePolicy.RefreshTimeoutSeconds));
+        timeout.CancelAfter(TimeSpan.FromSeconds(_readers[index].ReadTimeoutSeconds));
         var result = await ReadSafelyAsync(_readers[index], timeout.Token).ConfigureAwait(false);
         var nowUtc = DateTimeOffset.UtcNow;
         lock (_gate)

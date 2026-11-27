@@ -13,6 +13,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
     <Content Include="Assets\apple-mark.png" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\Claude-Mark-32.png" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Assets\Grok-Mark-144.png" CopyToOutputDirectory="PreserveNewest" />

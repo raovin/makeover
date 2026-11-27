@@ -3,6 +3,7 @@ using System.Drawing.Drawing2D;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
+using MacMakeover.Shell;
 
 namespace MacMakeover.MenuHost;
 
@@ -20,16 +21,19 @@ internal static class Program
     {
         if (args.Any(arg => arg.Equals("--self-test", StringComparison.OrdinalIgnoreCase)))
         {
+            RollingLog.SuppressForProcess();
             Environment.ExitCode = RunSelfTest();
             return;
         }
         if (args.Any(arg => arg.Equals("--regression-test", StringComparison.OrdinalIgnoreCase)))
         {
+            RollingLog.SuppressForProcess();
             Environment.ExitCode = RunRegressionTest(interactiveAltTab: false);
             return;
         }
         if (args.Any(arg => arg.Equals("--alt-tab-regression-test", StringComparison.OrdinalIgnoreCase)))
         {
+            RollingLog.SuppressForProcess();
             Environment.ExitCode = RunRegressionTest(interactiveAltTab: true);
             return;
         }
@@ -199,6 +203,15 @@ internal static class Program
                 !TryNormalizeCommand(new string('x', MaxPipeCommandLength + 1), out _) &&
                 SessionPipeNameSelfTest() &&
                 VolumeRestoreFailureSelfTest() &&
+                BrightnessWriteQueue.SelfTest() &&
+                RollingLog.SelfTest() &&
+                !NativeMethods.IsAltKeyDown((short)0x0001) &&
+                NativeMethods.IsAltKeyDown(unchecked((short)0x8000)) &&
+                MenuForm.OutsideClickSelfTest() &&
+                MenuForm.SanitizeWifiProfileName("Corp\"Wifi\r\n\0") == "CorpWifi" &&
+                MenuForm.TryReadWmiBrightnessSafely() &&
+                MenuForm.SliderStateSelfTest() &&
+                MenuForm.AiVisibilitySelfTest() &&
                 MenuContext.MaxCommandsPerDrain == 1 &&
                 PipeServerCapacity >= 2;
             if (!decisionMatrix) return 4;
@@ -243,21 +256,11 @@ internal static class Program
 
     internal static void Log(string message)
     {
-        try
-        {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "MacMakeover");
-            Directory.CreateDirectory(dir);
-            File.AppendAllText(
-                Path.Combine(dir, "menu-host.log"),
-                $"{DateTime.Now:s} {message}{Environment.NewLine}",
-                Encoding.UTF8);
-        }
-        catch
-        {
-            // Logging must never be able to take down the menu host.
-        }
+        var path = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "MacMakeover",
+            "menu-host.log");
+        RollingLog.AppendLine(path, $"{DateTime.Now:s} {message}");
     }
 
     internal static bool TryNormalizeCommand(string? rawCommand, out string command)
@@ -800,6 +803,9 @@ internal sealed class MenuContext : ApplicationContext
 
 internal sealed class MenuForm : Form
 {
+    private static readonly BrightnessWriteQueue BrightnessWrites = new(
+        WmiBrightness.SetPercent,
+        exception => Program.Log("SetBrightness failed: " + exception.Message));
     private readonly Color _panel = Color.FromArgb(26, 29, 34);
     private readonly Color _panelTop = Color.FromArgb(34, 38, 44);
     private readonly Color _panelBottom = Color.FromArgb(25, 28, 33);
@@ -827,6 +833,7 @@ internal sealed class MenuForm : Form
     private DateTime _shownAt;
     private IntPtr _foregroundAtShown;
     private bool _wasLeftMouseDown;
+    private bool _sawLeftButtonUpAfterShow;
     private bool _hasShown;
     private bool _managedResourcesDisposed;
     private int _hoverIndex = -1;
@@ -869,6 +876,8 @@ internal sealed class MenuForm : Form
         {
             _shownAt = DateTime.UtcNow;
             _foregroundAtShown = NativeMethods.GetForegroundWindowHandle();
+            _wasLeftMouseDown = (Control.MouseButtons & MouseButtons.Left) == MouseButtons.Left;
+            _sawLeftButtonUpAfterShow = !_wasLeftMouseDown;
             _hasShown = true;
             _outsideClickTimer.Start();
             _systemSwitchTimer.Start();
@@ -1020,7 +1029,7 @@ internal sealed class MenuForm : Form
         action();
     }
 
-    public static MenuForm CreateApple(bool anchorRight = false)
+    public static MenuForm CreateApple(bool anchorRight = false, string? aiVisibilityPath = null)
     {
         var form = new MenuForm(248);
         form.Text = "Apple Menu";
@@ -1029,6 +1038,8 @@ internal sealed class MenuForm : Form
         form.AddSeparator();
         form.AddItem("System Settings...", () => Start("ms-settings:"));
         form.AddItem("App Store", () => Start("ms-windows-store://home"));
+        var aiHidden = AiVisibilityPreference.IsHidden(aiVisibilityPath);
+        form.AddItem(aiHidden ? "Show AI" : "Hide AI", () => SetAiVisibility(!aiHidden, aiVisibilityPath));
         form.AddSeparator();
         form.AddItem("Recent Items", null, ">");
         form.AddSeparator();
@@ -1041,6 +1052,51 @@ internal sealed class MenuForm : Form
         form.AddItem("Lock Screen", () => Start("rundll32.exe", "user32.dll,LockWorkStation"));
         form.AddItem($"Log Out {FriendlyUserName()}...", () => Confirm("Log Out", "Sign out now?", "shutdown.exe", "/l"));
         return form;
+    }
+
+    private static void SetAiVisibility(bool hidden, string? path)
+    {
+        try { AiVisibilityPreference.SetHidden(hidden, path); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            Program.Log("Could not save AI visibility: " + exception.Message);
+            MessageBox.Show("Could not save the AI visibility setting.", hidden ? "Hide AI" : "Show AI",
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    internal static bool AiVisibilitySelfTest()
+    {
+        var directory = Directory.CreateTempSubdirectory("macmakeover-ai-visibility-");
+        var path = Path.Combine(directory.FullName, "config", "hide-ai");
+        try
+        {
+            using (var menu = CreateApple(aiVisibilityPath: path))
+            {
+                if (AiVisibilityPreference.IsHidden(path)) return false;
+                var hide = menu._rows.Single(row => row.Label == "Hide AI").Action;
+                if (hide is null) return false;
+                hide();
+            }
+            if (!AiVisibilityPreference.IsHidden(path)) return false;
+
+            using (var menu = CreateApple(aiVisibilityPath: path))
+            {
+                var show = menu._rows.Single(row => row.Label == "Show AI").Action;
+                if (show is null) return false;
+                show();
+            }
+            using var restoredMenu = CreateApple(aiVisibilityPath: path);
+            return !AiVisibilityPreference.IsHidden(path) && restoredMenu._rows.Any(row => row.Label == "Hide AI");
+        }
+        finally
+        {
+            // Only clean up the files and directories created by this test.
+            if (File.Exists(path)) File.Delete(path);
+            var config = Path.GetDirectoryName(path)!;
+            if (Directory.Exists(config)) Directory.Delete(config);
+            directory.Delete();
+        }
     }
 
     public static MenuForm CreateControlCenter()
@@ -1150,7 +1206,7 @@ internal sealed class MenuForm : Form
             () => ReadBrightnessPercent(cancellationToken),
             percent =>
             {
-                if (percent is { } value) brightness.Value = Math.Clamp(value / 100f, 0f, 1f);
+                if (percent is { } value) brightness.ApplyInitialValue(value / 100f);
             },
             cancellationToken);
     }
@@ -1178,56 +1234,58 @@ internal sealed class MenuForm : Form
         }
     }
 
-    private void LoadNetworkStateAsync(MenuRow header, IReadOnlyList<MenuRow> rows)
+    private async void LoadNetworkStateAsync(MenuRow header, IReadOnlyList<MenuRow> rows)
     {
         var cancellationToken = _lifetimeCts.Token;
-        _ = Task.Run(() =>
+        try
         {
-            try
-            {
-                var ssidTask = Task.Run(() => ReadWifiSsid(cancellationToken), cancellationToken);
-                var networksTask = Task.Run(() => ReadWifiNetworks(cancellationToken)
-                    .Where(name => !string.IsNullOrWhiteSpace(name))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .Take(rows.Count)
-                    .ToList(), cancellationToken);
-                Task.WaitAll(new Task[] { ssidTask, networksTask }, cancellationToken);
-                var currentSsid = ssidTask.Result;
-                var networks = networksTask.Result;
+            var ssidTask = Task.Run(() => ReadWifiSsid(cancellationToken), cancellationToken);
+            var networksTask = Task.Run(() => ReadWifiNetworks(cancellationToken)
+                .Where(name => !string.IsNullOrWhiteSpace(name))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(rows.Count)
+                .ToList(), cancellationToken);
+            await Task.WhenAll(ssidTask, networksTask).ConfigureAwait(false);
+            var currentSsid = await ssidTask.ConfigureAwait(false);
+            var networks = await networksTask.ConfigureAwait(false);
 
+            if (cancellationToken.IsCancellationRequested || IsDisposed || Disposing) return;
+            BeginInvoke(() =>
+            {
                 if (cancellationToken.IsCancellationRequested || IsDisposed || Disposing) return;
-                BeginInvoke(() =>
+                header.Detail = currentSsid is null ? "Not connected" : $"Connected to {currentSsid}";
+                var visibleCount = Math.Min(rows.Count, Math.Max(networks.Count, 1));
+                for (var index = 0; index < rows.Count; index++)
                 {
-                    if (cancellationToken.IsCancellationRequested || IsDisposed || Disposing) return;
-                    header.Detail = currentSsid is null ? "Not connected" : $"Connected to {currentSsid}";
-                    for (var index = 0; index < rows.Count; index++)
+                    var row = rows[index];
+                    row.Visible = index < visibleCount;
+                    if (!row.Visible) continue;
+
+                    if (networks.Count == 0)
                     {
-                        var row = rows[index];
-                        row.Visible = index < Math.Max(networks.Count, 1);
-                        if (!row.Visible) continue;
-
-                        if (networks.Count == 0)
-                        {
-                            row.Label = "No nearby networks found";
-                            row.Shortcut = string.Empty;
-                            row.Action = null;
-                            continue;
-                        }
-
-                        var network = networks[index];
-                        row.Label = network;
-                        row.Shortcut = network.Equals(currentSsid, StringComparison.OrdinalIgnoreCase) ? "Connected" : string.Empty;
-                        row.Action = () => ConnectWifiProfileAsync(network);
+                        row.Label = "No nearby networks found";
+                        row.Shortcut = string.Empty;
+                        row.Action = null;
+                        continue;
                     }
-                    FitHeight();
-                    Invalidate();
-                });
-            }
-            catch
-            {
-                // Panel may already be closed; state enrichment is best-effort.
-            }
-        }, cancellationToken);
+
+                    var network = networks[index];
+                    row.Label = network;
+                    row.Shortcut = network.Equals(currentSsid, StringComparison.OrdinalIgnoreCase) ? "Connected" : string.Empty;
+                    row.Action = () => ConnectWifiProfileAsync(network);
+                }
+                FitHeight();
+                Invalidate();
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            // Panel closed while probing Wi-Fi.
+        }
+        catch (Exception ex)
+        {
+            Program.Log("Network state probe failed: " + ex.Message);
+        }
     }
 
     private void LoadBluetoothStateAsync(MenuRow header)
@@ -1316,14 +1374,22 @@ internal sealed class MenuForm : Form
         return networks;
     }
 
+    internal static string SanitizeWifiProfileName(string ssid) =>
+        string.Concat(ssid.Where(ch => ch != '"' && !char.IsControl(ch))).Trim();
+
     private static void ConnectWifiProfileAsync(string ssid)
     {
         _ = Task.Run(() =>
         {
             try
             {
-                var safeName = ssid.Replace("\"", string.Empty);
-                RunHidden("netsh", $"wlan connect name=\"{safeName}\"", 7000);
+                var safeName = SanitizeWifiProfileName(ssid);
+                if (string.IsNullOrWhiteSpace(safeName)) return;
+                var (exitCode, output) = RunHiddenWithResult("netsh", ["wlan", "connect", $"name={safeName}"], 7000);
+                if (exitCode != 0)
+                {
+                    Program.Log($"Wi-Fi connect failed for '{safeName}' (exit {exitCode}): {output.Trim()}");
+                }
             }
             catch (Exception ex)
             {
@@ -1345,76 +1411,56 @@ internal sealed class MenuForm : Form
         }
     }
 
-    private static IEnumerable<string> ReadBluetoothDevices()
-    {
-        var devices = new List<string>();
-        try
-        {
-            const string command = "Get-PnpDevice -Class Bluetooth -Status OK | Where-Object { $_.FriendlyName -and $_.FriendlyName -notmatch 'Enumerator|Adapter|Protocol|Transport|RFCOMM|Generic Attribute|Microsoft Bluetooth|Intel' } | Select-Object -First 7 -ExpandProperty FriendlyName";
-            var output = RunHidden("powershell.exe", "-NoProfile -NonInteractive -Command \"" + command + "\"", 2500);
-            foreach (var rawLine in output.Split('\n'))
-            {
-                var name = rawLine.Trim();
-                if (!string.IsNullOrWhiteSpace(name))
-                {
-                    devices.Add(name);
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            Program.Log("ReadBluetoothDevices failed: " + ex.Message);
-        }
+    private static int? ReadBrightnessPercent(CancellationToken cancellationToken = default) =>
+        WmiBrightness.ReadPercent(cancellationToken);
 
-        return devices;
-    }
-
-    private static int? ReadBrightnessPercent(CancellationToken cancellationToken = default)
+    internal static bool TryReadWmiBrightnessSafely()
     {
         try
         {
-            var output = RunHidden("powershell.exe", "-NoProfile -NonInteractive -Command \"(Get-WmiObject -Namespace root/wmi -Class WmiMonitorBrightness).CurrentBrightness\"", 4000, cancellationToken);
-            return int.TryParse(output.Trim(), out var value) ? value : null;
+            var percent = ReadBrightnessPercent();
+            return percent is null || percent is >= 0 and <= 100;
         }
         catch
         {
-            return null;
+            return false;
         }
     }
 
     private static void SetBrightnessAsync(int percent)
     {
-        _ = Task.Run(() =>
-        {
-            try
-            {
-                RunHidden(
-                    "powershell.exe",
-                    $"-NoProfile -NonInteractive -Command \"(Get-WmiObject -Namespace root/wmi -Class WmiMonitorBrightnessMethods).WmiSetBrightness(1,{Math.Clamp(percent, 0, 100)})\"",
-                    5000);
-            }
-            catch (Exception ex)
-            {
-                Program.Log("SetBrightness failed: " + ex.Message);
-            }
-        });
+        _ = BrightnessWrites.Enqueue(percent);
     }
 
     private static string RunHidden(
         string fileName,
         string arguments,
         int timeoutMs,
+        CancellationToken cancellationToken = default) =>
+        RunHiddenCore(new ProcessStartInfo(fileName, arguments), timeoutMs, cancellationToken).Output;
+
+    private static (int ExitCode, string Output) RunHiddenWithResult(
+        string fileName,
+        IReadOnlyList<string> arguments,
+        int timeoutMs,
         CancellationToken cancellationToken = default)
     {
-        var psi = new ProcessStartInfo(fileName, arguments)
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
+        var psi = new ProcessStartInfo(fileName);
+        foreach (var argument in arguments) psi.ArgumentList.Add(argument);
+        return RunHiddenCore(psi, timeoutMs, cancellationToken);
+    }
+
+    private static (int ExitCode, string Output) RunHiddenCore(
+        ProcessStartInfo psi,
+        int timeoutMs,
+        CancellationToken cancellationToken = default)
+    {
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
         using var process = Process.Start(psi);
-        if (process is null) return string.Empty;
+        if (process is null) return (-1, string.Empty);
         var outputTask = process.StandardOutput.ReadToEndAsync();
         var errorTask = process.StandardError.ReadToEndAsync();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1424,8 +1470,8 @@ internal sealed class MenuForm : Form
         {
             process.WaitForExitAsync(timeout.Token).GetAwaiter().GetResult();
             var output = outputTask.GetAwaiter().GetResult();
-            _ = errorTask.GetAwaiter().GetResult();
-            return output;
+            var error = errorTask.GetAwaiter().GetResult();
+            return (process.ExitCode, string.IsNullOrWhiteSpace(output) ? error : output);
         }
         catch (OperationCanceledException)
         {
@@ -1442,7 +1488,7 @@ internal sealed class MenuForm : Form
                 // The best-effort probe may already have exited.
             }
 
-            return string.Empty;
+            return (-1, string.Empty);
         }
     }
 
@@ -1680,7 +1726,7 @@ internal sealed class MenuForm : Form
         var track = SliderTrackRect(RowRect(rowIndex));
         var usable = Math.Max(1, track.Width - track.Height);
         var value = Math.Clamp((x - track.Left - (track.Height / 2f)) / usable, 0f, 1f);
-        slider.Value = value;
+        slider.SetUserValue(value);
         Invalidate();
         slider.OnChange?.Invoke(value);
         if (commit)
@@ -1713,6 +1759,12 @@ internal sealed class MenuForm : Form
         Capture = false;
     }
 
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (!Capture) _dragRow = -1;
+    }
+
     private void DrawItem(Graphics graphics, Rectangle rect, MenuRow row, bool hovered)
     {
         var rowRect = Rectangle.Inflate(rect, -LogicalToDeviceUnits(2), -LogicalToDeviceUnits(2));
@@ -1735,21 +1787,39 @@ internal sealed class MenuForm : Form
         TextRenderer.DrawText(graphics, row.Label, _regularFont, textRect, _primaryText, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
     }
 
+    internal static bool OutsideClickSelfTest() =>
+        !ShouldCloseOnOutsideClick(false, true, true, false, TimeSpan.FromMilliseconds(200), false) &&
+        !ShouldCloseOnOutsideClick(true, false, true, false, TimeSpan.FromMilliseconds(200), false) &&
+        !ShouldCloseOnOutsideClick(true, true, true, false, TimeSpan.FromMilliseconds(60), false) &&
+        !ShouldCloseOnOutsideClick(true, true, true, false, TimeSpan.FromMilliseconds(120), true) &&
+        ShouldCloseOnOutsideClick(true, true, true, false, TimeSpan.FromMilliseconds(120), false);
+
+    internal static bool ShouldCloseOnOutsideClick(
+        bool hasShown,
+        bool sawLeftButtonUpAfterShow,
+        bool leftMouseDown,
+        bool wasLeftMouseDown,
+        TimeSpan elapsedSinceShown,
+        bool cursorInsideBounds)
+    {
+        if (!hasShown || !sawLeftButtonUpAfterShow || elapsedSinceShown.TotalMilliseconds < 100)
+            return false;
+        return leftMouseDown && !wasLeftMouseDown && !cursorInsideBounds;
+    }
+
     private void CloseAfterOutsideClick()
     {
-        if (!_hasShown)
-        {
-            return;
-        }
+        if (!_hasShown) return;
 
         var leftMouseDown = (Control.MouseButtons & MouseButtons.Left) == MouseButtons.Left;
-        if ((DateTime.UtcNow - _shownAt).TotalMilliseconds < 420)
-        {
-            _wasLeftMouseDown = leftMouseDown;
-            return;
-        }
-
-        if (leftMouseDown && !_wasLeftMouseDown && !Bounds.Contains(Cursor.Position))
+        if (!leftMouseDown) _sawLeftButtonUpAfterShow = true;
+        if (ShouldCloseOnOutsideClick(
+                _hasShown,
+                _sawLeftButtonUpAfterShow,
+                leftMouseDown,
+                _wasLeftMouseDown,
+                DateTime.UtcNow - _shownAt,
+                Bounds.Contains(Cursor.Position)))
         {
             Close();
         }
@@ -1822,9 +1892,25 @@ internal sealed class MenuForm : Form
         Process.Start(new ProcessStartInfo(fileName, arguments) { UseShellExecute = true });
     }
 
+    private static bool ShowWarningConfirmation(string title, string message)
+    {
+        using var owner = new Form
+        {
+            TopMost = true,
+            ShowInTaskbar = false,
+            FormBorderStyle = FormBorderStyle.None,
+            StartPosition = FormStartPosition.CenterScreen,
+            Size = new Size(1, 1),
+            Opacity = 0
+        };
+        owner.Show();
+        owner.Activate();
+        return MessageBox.Show(owner, message, title, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes;
+    }
+
     private static void Confirm(string title, string message, string fileName, string arguments)
     {
-        if (MessageBox.Show(message, title, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
+        if (ShowWarningConfirmation(title, message))
         {
             Start(fileName, arguments);
         }
@@ -1858,11 +1944,7 @@ internal sealed class MenuForm : Form
 
     private static void ConfirmSleep()
     {
-        var confirmed = MessageBox.Show(
-            "Put this PC to sleep now?",
-            "Sleep",
-            MessageBoxButtons.YesNo,
-            MessageBoxIcon.Warning) == DialogResult.Yes;
+        var confirmed = ShowWarningConfirmation("Sleep", "Put this PC to sleep now?");
         if (!confirmed) return;
 
         var suspended = ExecuteConfirmedSleep(
@@ -1962,8 +2044,20 @@ internal sealed class MenuForm : Form
         public SliderInfo? Slider { get; set; }
     }
 
+    internal static bool SliderStateSelfTest()
+    {
+        var slider = new SliderInfo();
+        slider.ApplyInitialValue(0.3f);
+        if (slider.Value != 0.3f) return false;
+        slider.SetUserValue(0.8f);
+        slider.ApplyInitialValue(0.2f);
+        return slider.Value == 0.8f;
+    }
+
     private sealed class SliderInfo
     {
+        private bool _hasUserValue;
+
         public string Glyph { get; set; } = string.Empty;
 
         public float Value { get; set; } = 0.5f;
@@ -1971,6 +2065,17 @@ internal sealed class MenuForm : Form
         public Action<float>? OnChange { get; set; }
 
         public Action<float>? OnCommit { get; set; }
+
+        public void SetUserValue(float value)
+        {
+            _hasUserValue = true;
+            Value = Math.Clamp(value, 0f, 1f);
+        }
+
+        public void ApplyInitialValue(float value)
+        {
+            if (!_hasUserValue) Value = Math.Clamp(value, 0f, 1f);
+        }
     }
 }
 
@@ -2059,11 +2164,13 @@ internal static class NativeMethods
         SetWindowPos(form.Handle, HwndTopMost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate | SwpShowWindow);
     }
 
+    internal static bool IsAltKeyDown(short asyncKeyState) =>
+        (asyncKeyState & unchecked((short)0x8000)) != 0;
+
     public static bool IsAltPressed()
     {
         const int vkMenu = 0x12;
-        var state = GetAsyncKeyState(vkMenu);
-        return (state & unchecked((short)0x8000)) != 0 || (state & 0x0001) != 0;
+        return IsAltKeyDown(GetAsyncKeyState(vkMenu));
     }
 
     public static void PressAltTab(Action? whilePressed = null)
@@ -2157,143 +2264,10 @@ internal static class NativeMethods
     }
 }
 
-// Master-volume control over Core Audio (IAudioEndpointVolume) so the Control Center
-// sound slider drives the real system volume with no shelling out.
+// Master-volume control delegates to shared Core Audio endpoint helper.
 internal static class VolumeService
 {
-    private static IAudioEndpointVolume? _endpoint;
+    public static float? GetMasterVolume() => MacMakeover.Shell.CoreAudioVolume.GetMasterVolume(Program.Log);
 
-    public static float? GetMasterVolume()
-    {
-        try
-        {
-            // The default output can change while the resident host keeps running.
-            // Refresh when a new Control Center is created so the slider never keeps
-            // controlling an old HDMI/headset endpoint.
-            ReleaseEndpoint();
-            Marshal.ThrowExceptionForHR(Endpoint().GetMasterVolumeLevelScalar(out var level));
-            return level;
-        }
-        catch (Exception ex)
-        {
-            Program.Log("Volume read failed: " + ex);
-            ReleaseEndpoint();
-            return null;
-        }
-    }
-
-    public static void SetMasterVolume(float level)
-    {
-        level = Math.Clamp(level, 0f, 1f);
-        try
-        {
-            var context = Guid.Empty;
-            Marshal.ThrowExceptionForHR(Endpoint().SetMasterVolumeLevelScalar(level, ref context));
-        }
-        catch (Exception first)
-        {
-            // Endpoint changes and device sleep can invalidate the cached COM object.
-            // Refresh once and retry before surfacing the failure in the diagnostic log.
-            ReleaseEndpoint();
-            try
-            {
-                var context = Guid.Empty;
-                Marshal.ThrowExceptionForHR(Endpoint().SetMasterVolumeLevelScalar(level, ref context));
-            }
-            catch (Exception retry)
-            {
-                Program.Log($"Volume write failed at {level:P0}: {first}; retry: {retry}");
-                ReleaseEndpoint();
-            }
-        }
-    }
-
-    private static IAudioEndpointVolume Endpoint()
-    {
-        if (_endpoint is not null) return _endpoint;
-        var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
-        try
-        {
-            Marshal.ThrowExceptionForHR(enumerator.GetDefaultAudioEndpoint(0, 1, out var device)); // eRender, eMultimedia
-            try
-            {
-                var iid = typeof(IAudioEndpointVolume).GUID;
-                Marshal.ThrowExceptionForHR(device.Activate(ref iid, 23, IntPtr.Zero, out var obj)); // CLSCTX_ALL
-                _endpoint = (IAudioEndpointVolume)obj;
-                return _endpoint;
-            }
-            finally
-            {
-                Marshal.FinalReleaseComObject(device);
-            }
-        }
-        finally
-        {
-            Marshal.FinalReleaseComObject(enumerator);
-        }
-    }
-
-    private static void ReleaseEndpoint()
-    {
-        if (_endpoint is null) return;
-        try
-        {
-            Marshal.FinalReleaseComObject(_endpoint);
-        }
-        catch
-        {
-            // A disconnected endpoint can already have released its COM wrapper.
-        }
-        finally
-        {
-            _endpoint = null;
-        }
-    }
-
-    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
-    private class MMDeviceEnumeratorComObject
-    {
-    }
-
-    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IMMDeviceEnumerator
-    {
-        [PreserveSig]
-        int EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr devices);
-
-        [PreserveSig]
-        int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice endpoint);
-    }
-
-    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IMMDevice
-    {
-        [PreserveSig]
-        int Activate(ref Guid iid, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object iface);
-    }
-
-    [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IAudioEndpointVolume
-    {
-        [PreserveSig]
-        int RegisterControlChangeNotify(IntPtr notify);
-
-        [PreserveSig]
-        int UnregisterControlChangeNotify(IntPtr notify);
-
-        [PreserveSig]
-        int GetChannelCount(out uint count);
-
-        [PreserveSig]
-        int SetMasterVolumeLevel(float levelDb, ref Guid eventContext);
-
-        [PreserveSig]
-        int SetMasterVolumeLevelScalar(float level, ref Guid eventContext);
-
-        [PreserveSig]
-        int GetMasterVolumeLevel(out float levelDb);
-
-        [PreserveSig]
-        int GetMasterVolumeLevelScalar(out float level);
-    }
+    public static void SetMasterVolume(float level) => MacMakeover.Shell.CoreAudioVolume.SetMasterVolume(level, Program.Log);
 }

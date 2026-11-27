@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
   [switch]$SkipBuild,
-  [switch]$SelfTestOnly
+  [switch]$SelfTestOnly,
+  [ref]$ShellTouched,
+  [System.Collections.IDictionary]$PromotionState = @{}
 )
 
 Set-StrictMode -Version Latest
@@ -249,6 +251,9 @@ foreach ($required in @(
     'deployment-manifest.json',
     'native-taskbar-pins.json',
     'Assets\apple-mark.png',
+    'Assets\Claude-Mark-32.png',
+    'Assets\Grok-Mark-144.png',
+    'Assets\OpenAI-Blossom.svg',
     'Assets\Fonts\Manrope-Regular.ttf',
     'Assets\Fonts\Manrope-SemiBold.ttf',
     'Assets\Fonts\JetBrainsMono-Medium.ttf'
@@ -258,7 +263,14 @@ foreach ($required in @(
   }
 }
 
+# Reject a broken staged release before touching any live processes or binaries.
+Invoke-NativeShellPreflight -DeploymentRoot $artifactRoot
+
+$PromotionState['TaskStates'] = Get-NativeShellTaskEnabledState -DeploymentRoot $deploymentRoot
+$PromotionState['ExpectedFiles'] = Get-NativeShellDeploymentFiles -DeploymentRoot $deploymentRoot
+
 $deployedDock = Join-Path $deploymentRoot 'MacMakeover.Dock.exe'
+if ($null -ne $ShellTouched) { $ShellTouched.Value = $true }
 Stop-NativeShellTasks -DeploymentRoot $deploymentRoot
 if (Test-Path -LiteralPath $deployedDock) {
   $shutdown = Start-Process -FilePath $deployedDock -ArgumentList '--shutdown' -Wait -PassThru -WindowStyle Hidden
@@ -270,9 +282,14 @@ if (Test-Path -LiteralPath $deployedDock) {
 Get-NativeShellCurrentSessionProcess -ProcessName @('MacMakeover.MenuBar', 'MacMakeover.MenuHost', 'MacMakeover.Dock', 'MacMakeover.Supervisor', 'AwakeAndAvailable') |
   Stop-Process -Force -ErrorAction SilentlyContinue
 if ($artifactRoot -ne $deploymentRoot) {
+  # Save the full staged file set before the first copy. On a partial copy the
+  # recovery path must not restart an executable beside mismatched DLLs/deps.
+  $PromotionState['ExpectedFiles'] = Get-NativeShellDeploymentFiles -DeploymentRoot $artifactRoot
   New-Item -ItemType Directory -Force -Path $deploymentRoot | Out-Null
+  Get-ChildItem -LiteralPath $deploymentRoot -Filter '*.pdb' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
   Copy-Item -Path (Join-Path $artifactRoot '*') -Destination $deploymentRoot -Recurse -Force
 }
+Assert-NativeShellDeploymentFiles -DeploymentRoot $deploymentRoot -ExpectedFiles $PromotionState['ExpectedFiles']
 
 $manifestFile = Join-Path $deploymentRoot 'deployment-manifest.json'
 if (-not (Test-Path -LiteralPath $manifestFile)) {
@@ -290,6 +307,11 @@ foreach ($exeName in @('MacMakeover.MenuBar.exe', 'MacMakeover.MenuHost.exe', 'M
   if ($actualHash -ne $expectedHash) {
     throw "Deployed file $exeName hash mismatch. Expected $expectedHash, got $actualHash."
   }
+}
+$assemblyCheck = Test-NativeShellManagedAssemblyHashes -DeploymentRoot $deploymentRoot -Manifest $manifest
+foreach ($warning in $assemblyCheck.Warnings) { Write-Warning $warning }
+if ($assemblyCheck.Failures.Count -gt 0) {
+  throw ($assemblyCheck.Failures -join [Environment]::NewLine)
 }
 
 & (Join-Path $PSScriptRoot 'Install-AppleMenuHandler.ps1')
@@ -332,7 +354,7 @@ if (-not (Test-Path -LiteralPath $startupSerializeKey)) {
 # Keep any remaining user startup entries responsive; native-shell startup itself is task-based.
 New-ItemProperty -LiteralPath $startupSerializeKey -Name StartupDelayInMSec `
   -Value 0 -PropertyType DWord -Force | Out-Null
-Register-NativeShellTasks -DeploymentRoot $deploymentRoot
+Register-NativeShellTasks -DeploymentRoot $deploymentRoot -StartDisabled
 foreach ($legacyRunValue in 'MacMakeoverMenuHost', 'MacMakeoverMenuBar', 'MacMakeoverDock', 'MacMakeoverAwakeAndAvailable') {
   Remove-ItemProperty -LiteralPath $runKey -Name $legacyRunValue -ErrorAction SilentlyContinue
 }
@@ -343,7 +365,8 @@ $prepared = [ordered]@{
   preparedAt = $preparedAt
   promotionRunId = $promotionRunId
   deploymentRoot = $deploymentRoot
+  deploymentFileHashes = $PromotionState['ExpectedFiles']
   policyWallpaper = (Join-Path $env:LOCALAPPDATA 'MacMakeover\wallpapers\mac-wallpaper-policy.png')
-} | ConvertTo-Json
+} | ConvertTo-Json -Depth 6
 [System.IO.File]::WriteAllText($preparedPath, $prepared, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host 'Unelevated native-shell user profile prepared.'

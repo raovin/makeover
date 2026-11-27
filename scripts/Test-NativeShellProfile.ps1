@@ -5,6 +5,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'NativeShellTasks.ps1')
 
 $failures = [System.Collections.Generic.List[string]]::new()
 $warnings = [System.Collections.Generic.List[string]]::new()
@@ -38,6 +39,35 @@ if ($dock.Count -ne 1) { $failures.Add("Expected one Dock process; found $($dock
 if ($supervisor.Count -ne 1) { $failures.Add("Expected one native-shell supervisor process; found $($supervisor.Count).") }
 if ($awake.Count -ne 1) { $failures.Add("Expected one Awake & Available process; found $($awake.Count).") }
 
+$dockMode = $null
+$modeOutput = Join-Path ([IO.Path]::GetTempPath()) ("MacMakeover-DockStatus-{0}.json" -f [Guid]::NewGuid().ToString('N'))
+$modeProbe = $null
+try {
+  $modeProbe = Start-Process -FilePath (Join-Path $deploymentRoot 'MacMakeover.Dock.exe') `
+    -ArgumentList @('--status', '--output', ('"{0}"' -f $modeOutput)) -PassThru -WindowStyle Hidden
+  if (-not $modeProbe.WaitForExit(10000)) {
+    $modeProbe.Kill($true)
+    throw 'Dock status query exceeded ten seconds.'
+  }
+  if (-not (Test-Path -LiteralPath $modeOutput)) {
+    throw 'The installed Dock did not return mode status; this build may not support the mode-aware profile check.'
+  }
+  $modeStatus = Get-Content -LiteralPath $modeOutput -Raw | ConvertFrom-Json -AsHashtable
+  if ($modeProbe.ExitCode -ne 0 -or $modeStatus.IsReachable -ne $true -or $modeStatus.Error) {
+    throw "Dock mode could not be verified: $($modeStatus.Error)"
+  }
+  if ($modeStatus.Transitioning -ne $false -or $modeStatus.Mode -notin @('Dock', 'NativeTaskbar')) {
+    throw 'Dock mode is unknown or a mode transition is still running.'
+  }
+  $dockMode = [string]$modeStatus.Mode
+  Write-Host "Dock mode: $dockMode"
+} catch {
+  $failures.Add($_.Exception.Message)
+} finally {
+  if ($modeProbe) { $modeProbe.Dispose() }
+  if (Test-Path -LiteralPath $modeOutput) { Remove-Item -LiteralPath $modeOutput -Force }
+}
+
 $manifestPath = Join-Path $deploymentRoot 'deployment-manifest.json'
 $manifestExecutables = @(
   'MacMakeover.MenuBar.exe',
@@ -63,6 +93,9 @@ if (-not (Test-Path -LiteralPath $manifestPath)) {
         }
       }
     }
+    $assemblyCheck = Test-NativeShellManagedAssemblyHashes -DeploymentRoot $deploymentRoot -Manifest $manifestData
+    foreach ($failure in $assemblyCheck.Failures) { $failures.Add($failure) }
+    foreach ($warning in $assemblyCheck.Warnings) { $warnings.Add($warning) }
   } catch {
     $failures.Add("Failed to parse deployment manifest: $($_.Exception.Message)")
   }
@@ -102,6 +135,9 @@ foreach ($required in @(
     'deployment-manifest.json',
     'native-taskbar-pins.json',
     'Assets\apple-mark.png',
+    'Assets\Claude-Mark-32.png',
+    'Assets\Grok-Mark-144.png',
+    'Assets\OpenAI-Blossom.svg',
     'Assets\Fonts\Manrope-Regular.ttf',
     'Assets\Fonts\Manrope-SemiBold.ttf',
     'Assets\Fonts\JetBrainsMono-Medium.ttf',
@@ -329,15 +365,13 @@ foreach ($legacyRunValue in 'MacMakeoverMenuHost', 'MacMakeoverMenuBar', 'MacMak
 $startupDelayProperty = Get-ItemProperty `
   'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize' `
   -Name StartupDelayInMSec -ErrorAction SilentlyContinue
-$startupDelay = if ($startupDelayProperty) {
-  $startupDelayProperty.PSObject.Properties['StartupDelayInMSec'].Value
-} else { $null }
+$startupDelay = Get-NativeShellOptionalProperty $startupDelayProperty 'StartupDelayInMSec'
 if ($startupDelay -ne 0) {
   $failures.Add('Explorer startup delay is enabled; the menu bar and dock may appear about a minute late after sign-in.')
 }
 
 $mod = Get-ItemProperty -LiteralPath $modRegistry -ErrorAction SilentlyContinue
-if ($mod -and -not $mod.Disabled) {
+if ($mod -and -not (Get-NativeShellOptionalProperty $mod 'Disabled')) {
   $failures.Add('Windows 11 Taskbar Styler must stay disabled while MacMakeover.Dock owns the production dock.')
 }
 $windhawkService = Get-Service -Name Windhawk -ErrorAction SilentlyContinue
@@ -348,14 +382,28 @@ $windhawkUiTask = Get-ScheduledTask -TaskName 'WindhawkRunUITask' -ErrorAction S
 if ($windhawkUiTask -and $windhawkUiTask.State -ne 'Disabled') {
   $failures.Add('Windhawk UI recovery task must remain disabled in the production profile.')
 }
-$advancedSearch = (Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' -Name SearchboxTaskbarMode -ErrorAction SilentlyContinue).SearchboxTaskbarMode
+$advancedSettings = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' -ErrorAction SilentlyContinue
+$advancedSearch = Get-NativeShellOptionalProperty $advancedSettings 'SearchboxTaskbarMode'
 $searchSettings = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Search' -ErrorAction SilentlyContinue
+$searchMode = Get-NativeShellOptionalProperty $searchSettings 'SearchboxTaskbarMode'
+$searchModeCache = Get-NativeShellOptionalProperty $searchSettings 'SearchboxTaskbarModeCache'
 if ($advancedSearch -ne 0 -or
-    $searchSettings.SearchboxTaskbarMode -ne 0 -or
-    $searchSettings.SearchboxTaskbarModeCache -ne 0) {
-  $failures.Add('Windows Search is still configured to appear in the native dock.')
+    $searchMode -ne 0 -or
+    $searchModeCache -ne 0) {
+  $failures.Add('Windows Search settings are missing or not set to hidden in the Explorer Advanced/Search registry values.')
 }
 
+if (-not ('NativeShellProfileDpi' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class NativeShellProfileDpi {
+  [DllImport("user32.dll")]
+  public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
+}
+'@
+}
+[void][NativeShellProfileDpi]::SetProcessDpiAwarenessContext([IntPtr](-4))
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -TypeDefinition @'
 using System;
@@ -367,33 +415,45 @@ public static class NativeShellProbe {
   public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)]
   public static extern int GetClassName(IntPtr window, System.Text.StringBuilder className, int maxCount);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int maxCount);
   [DllImport("user32.dll")]
   public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
   [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
   public static extern IntPtr GetWindowLongPtr(IntPtr window, int index);
   [DllImport("user32.dll")]
   public static extern bool GetWindowRect(IntPtr window, out Rect rectangle);
+  [StructLayout(LayoutKind.Sequential)]
+  public struct AppBarData { public int Size; public IntPtr Window; public uint Callback; public uint Edge; public Rect Bounds; public IntPtr Parameter; }
+  [DllImport("shell32.dll")]
+  public static extern UIntPtr SHAppBarMessage(uint message, ref AppBarData data);
   public struct Rect { public int Left; public int Top; public int Right; public int Bottom; }
   public delegate bool EnumWindowsProc(IntPtr window, IntPtr parameter);
 }
 '@
 $taskbarWindows = [System.Collections.Generic.List[System.IntPtr]]::new()
 $visibleDockWindows = [System.Collections.Generic.List[System.IntPtr]]::new()
+$dockSurfaceWindows = [System.Collections.Generic.List[System.IntPtr]]::new()
+$dockGapWindows = [System.Collections.Generic.List[System.IntPtr]]::new()
+$explorerIds = @(Get-CurrentSessionProcess -ProcessName 'explorer' | ForEach-Object { $_.Id })
 $enumTaskbars = [NativeShellProbe+EnumWindowsProc]{
   param([IntPtr]$window, [IntPtr]$parameter)
   $className = [Text.StringBuilder]::new(64)
   [void][NativeShellProbe]::GetClassName($window, $className, $className.Capacity)
-  if ($className.ToString() -in @('Shell_TrayWnd', 'Shell_SecondaryTrayWnd')) {
-    $taskbarWindows.Add($window)
-  }
   $processId = [uint32]0
   [void][NativeShellProbe]::GetWindowThreadProcessId($window, [ref]$processId)
-  $bounds = New-Object NativeShellProbe+Rect
-  [void][NativeShellProbe]::GetWindowRect($window, [ref]$bounds)
-  if ($dock.Count -eq 1 -and $processId -eq $dock[0].Id -and
+  if ($className.ToString() -in @('Shell_TrayWnd', 'Shell_SecondaryTrayWnd') -and $processId -in $explorerIds) {
+    $taskbarWindows.Add($window)
+  }
+  if ($dock.Count -eq 1 -and $processId -eq $dock[0].Id) {
+    $title = [Text.StringBuilder]::new(128)
+    [void][NativeShellProbe]::GetWindowText($window, $title, $title.Capacity)
+    if ($title.ToString() -eq 'Vesper Dock Work Area') { $dockGapWindows.Add($window) }
+    if ($title.ToString() -eq 'Vesper Dock') { $dockSurfaceWindows.Add($window) }
+  }
+  if ($dockSurfaceWindows.Contains($window) -and
       [NativeShellProbe]::IsWindowVisible($window) -and
-      (([NativeShellProbe]::GetWindowLongPtr($window, -20).ToInt64() -band 8) -ne 0) -and
-      ($bounds.Right - $bounds.Left) -gt 500 -and ($bounds.Bottom - $bounds.Top) -gt 20) {
+      (([NativeShellProbe]::GetWindowLongPtr($window, -20).ToInt64() -band 8) -ne 0)) {
     $visibleDockWindows.Add($window)
   }
   return $true
@@ -403,13 +463,24 @@ if ($taskbarWindows.Count -lt [Windows.Forms.Screen]::AllScreens.Count) {
   $failures.Add('The native taskbar work-area owner is missing.')
 }
 foreach ($taskbarWindow in $taskbarWindows) {
-  if ([NativeShellProbe]::IsWindowVisible($taskbarWindow)) {
+  if ($dockMode -eq 'Dock' -and [NativeShellProbe]::IsWindowVisible($taskbarWindow)) {
     $failures.Add('A duplicate primary or secondary native taskbar is visible behind MacMakeover.Dock.')
+  } elseif ($dockMode -eq 'NativeTaskbar' -and -not [NativeShellProbe]::IsWindowVisible($taskbarWindow)) {
+    $failures.Add('Native-tray mode has a hidden Explorer taskbar.')
   }
 }
-if ($visibleDockWindows.Count -lt [Windows.Forms.Screen]::AllScreens.Count) {
+if ($dockMode -eq 'Dock' -and $visibleDockWindows.Count -ne [Windows.Forms.Screen]::AllScreens.Count) {
   $failures.Add("Expected one visible topmost dock per display; found $($visibleDockWindows.Count).")
 }
+if ($dockMode -eq 'Dock' -and $dockGapWindows.Count -ne [Windows.Forms.Screen]::AllScreens.Count) {
+  $failures.Add("Expected one Dock work-area AppBar window per display; found $($dockGapWindows.Count).")
+}
+if ($dockMode -eq 'NativeTaskbar' -and ($dockSurfaceWindows.Count -ne 0 -or $dockGapWindows.Count -ne 0)) {
+  $failures.Add("Native-tray mode retained $($dockSurfaceWindows.Count) Dock windows and $($dockGapWindows.Count) Dock work-area AppBar windows.")
+}
+$appBarState = New-Object NativeShellProbe+AppBarData
+$appBarState.Size = [Runtime.InteropServices.Marshal]::SizeOf($appBarState)
+$nativeAutoHide = ([NativeShellProbe]::SHAppBarMessage(4, [ref]$appBarState).ToUInt64() -band 1) -ne 0
 
 Add-Type -TypeDefinition @'
 using System;
@@ -436,6 +507,23 @@ foreach ($screen in [Windows.Forms.Screen]::AllScreens) {
   if ($screen.WorkingArea.Top -le $screen.Bounds.Top) {
     $failures.Add("$($screen.DeviceName) has no reserved top menu-bar work area.")
   }
+  if ($dockMode -eq 'NativeTaskbar') {
+    $screenTaskbars = @($taskbarWindows | Where-Object {
+        [Windows.Forms.Screen]::FromHandle($_).DeviceName -eq $screen.DeviceName
+      })
+    if ($screenTaskbars.Count -ne 1) {
+      $failures.Add("$($screen.DeviceName) has $($screenTaskbars.Count) Explorer taskbars in native-tray mode; expected one.")
+      continue
+    }
+    $nativeBounds = New-Object NativeShellProbe+Rect
+    [void][NativeShellProbe]::GetWindowRect($screenTaskbars[0], [ref]$nativeBounds)
+    $nativeBottom = if ($nativeAutoHide) { $screen.Bounds.Bottom } else { $nativeBounds.Top }
+    if ($screen.WorkingArea.Bottom -ne $nativeBottom) {
+      $failures.Add("$($screen.DeviceName) retains an unexpected bottom work area in native-tray mode: $($screen.WorkingArea.Bottom); expected $nativeBottom from Explorer's taskbar.")
+    }
+    continue
+  }
+  if ($dockMode -ne 'Dock') { continue }
   if ($screen.WorkingArea.Bottom -ge $screen.Bounds.Bottom) {
     $failures.Add("$($screen.DeviceName) has no reserved bottom dock work area.")
   }
@@ -465,7 +553,8 @@ $protocols = @(
   'macmakeover-notification-center'
 )
 foreach ($protocol in $protocols) {
-  $command = (Get-ItemProperty -LiteralPath "Registry::HKEY_CURRENT_USER\Software\Classes\$protocol\shell\open\command" -ErrorAction SilentlyContinue).'(default)'
+  $commandProperty = Get-ItemProperty -LiteralPath "Registry::HKEY_CURRENT_USER\Software\Classes\$protocol\shell\open\command" -ErrorAction SilentlyContinue
+  $command = Get-NativeShellOptionalProperty $commandProperty '(default)'
   if ([string]::IsNullOrWhiteSpace($command)) {
     $failures.Add("Protocol is not registered: $protocol")
   } elseif ($command -match 'wscript|powershell') {
@@ -476,11 +565,8 @@ foreach ($protocol in $protocols) {
   }
 }
 
-$wallpaper = $null
 $wallpaperProperty = Get-ItemProperty 'HKCU:\Control Panel\Desktop' -Name Wallpaper -ErrorAction SilentlyContinue
-if ($wallpaperProperty) {
-  $wallpaper = $wallpaperProperty.PSObject.Properties['Wallpaper'].Value
-}
+$wallpaper = Get-NativeShellOptionalProperty $wallpaperProperty 'Wallpaper'
 if ($wallpaper -notmatch 'MacMakeover\\wallpapers\\mac-wallpaper\.jpg$' -or -not (Test-Path -LiteralPath $wallpaper)) {
   $failures.Add('The Mac wallpaper is not applied from the managed local copy.')
 } else {
@@ -497,9 +583,8 @@ if ($wallpaper) { $validWallpaperPaths.Add([IO.Path]::GetFullPath($wallpaper)) }
 $wallpaperPolicyProperty = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\System' `
   -Name Wallpaper, WallpaperStyle -ErrorAction SilentlyContinue
 if ($wallpaperPolicyProperty) {
-  $wallpaperPolicy = $wallpaperPolicyProperty.PSObject.Properties['Wallpaper'].Value
-  $wallpaperPolicyStyleProperty = $wallpaperPolicyProperty.PSObject.Properties['WallpaperStyle']
-  if ($wallpaperPolicyStyleProperty) { $wallpaperPolicyStyle = [string]$wallpaperPolicyStyleProperty.Value }
+  $wallpaperPolicy = Get-NativeShellOptionalProperty $wallpaperPolicyProperty 'Wallpaper'
+  $wallpaperPolicyStyle = Get-NativeShellOptionalProperty $wallpaperPolicyProperty 'WallpaperStyle'
 }
 if (-not [string]::IsNullOrWhiteSpace($wallpaperPolicy)) {
   $managedPolicyWallpaper = Join-Path $env:LOCALAPPDATA 'MacMakeover\wallpapers\mac-wallpaper-policy.png'
@@ -534,9 +619,7 @@ $virtualDesktopWallpapers = Get-ChildItem `
   'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops\Desktops' `
   -ErrorAction SilentlyContinue | ForEach-Object {
     $desktopWallpaperProperty = Get-ItemProperty -LiteralPath $_.PSPath -Name Wallpaper -ErrorAction SilentlyContinue
-    if ($desktopWallpaperProperty) {
-      $desktopWallpaperProperty.PSObject.Properties['Wallpaper'].Value
-    }
+    Get-NativeShellOptionalProperty $desktopWallpaperProperty 'Wallpaper'
   }
 if ($virtualDesktopWallpapers | Where-Object {
     $_ -and -not $validWallpaperPaths.Contains([IO.Path]::GetFullPath([string]$_))
@@ -586,9 +669,12 @@ if (-not $guardLaunchOk) {
 $pinManifest = Get-Content -LiteralPath (Join-Path $repoRoot 'config\native-taskbar-pins.json') -Raw |
   ConvertFrom-Json
 $taskband = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband' -ErrorAction SilentlyContinue
-$taskbandText = if ($taskband) {
-  [Text.Encoding]::Unicode.GetString(@($taskband.Favorites) + @($taskband.FavoritesResolve))
-} else { '' }
+$taskbandText = ''
+foreach ($valueName in @('Favorites', 'FavoritesResolve')) {
+  $binaryPins = Get-NativeShellOptionalProperty $taskband $valueName
+  if ($binaryPins -is [byte[]]) { $taskbandText += [Text.Encoding]::Unicode.GetString($binaryPins) }
+  elseif ($null -ne $binaryPins) { $warnings.Add("Taskband $valueName is not binary; verifying pins through shortcuts instead.") }
+}
 $shortcutRoot = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
 foreach ($pin in $pinManifest.pins) {
   $foundInTaskband = @($pin.taskbandPatterns | Where-Object {

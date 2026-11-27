@@ -4,6 +4,7 @@ using System.IO.Pipes;
 using System.Globalization;
 using System.Text;
 using System.Xml.Linq;
+using MacMakeover.Shell;
 
 namespace MacMakeover.MenuBar;
 
@@ -15,7 +16,8 @@ internal enum BarAction
     Volume,
     ControlCenter,
     Notifications,
-    Calendar
+    Calendar,
+    WindowsTray
 }
 
 internal enum TelemetryKind
@@ -220,6 +222,7 @@ internal sealed class MenuBarForm : Form
     private readonly bool _preview;
     private readonly string? _previewPower;
     private readonly List<(Rectangle Bounds, BarAction Action)> _hits = [];
+    private readonly List<(Rectangle Bounds, TelemetryKind Kind)> _usageTooltips = [];
     private readonly List<(Rectangle Bounds, TrayAppSnapshot App)> _trayHits = [];
     private readonly TrayIconCache _trayIcons;
     private readonly ToolTip _toolTip = new() { InitialDelay = 400, ReshowDelay = 100, AutoPopDelay = 5000 };
@@ -237,6 +240,7 @@ internal sealed class MenuBarForm : Form
     private readonly uint _taskbarCreatedMessage;
     private bool _appBarRegistered;
     private BarAction? _hovered;
+    private bool _usageTooltipActive;
     private string? _hoveredTrayKey;
     private bool _trayOverflowHovered;
     private Rectangle? _trayOverflowBounds;
@@ -248,6 +252,11 @@ internal sealed class MenuBarForm : Form
     private int _managedResourcesDisposed;
     private int _clockFullSlotWidth;
     private int _clockCompactSlotWidth;
+    private int _dockModeSlotWidth;
+    private DockModeStatus? _dockMode;
+    private bool _dockModeCommandPending;
+    private int _dockModeRevision;
+    private readonly HashSet<string> _pendingTrayActions = new(StringComparer.OrdinalIgnoreCase);
 
     public MenuBarForm(Screen screen, SystemStateProvider state, bool preview, string? previewPower)
     {
@@ -258,7 +267,6 @@ internal sealed class MenuBarForm : Form
         _trayIcons = new TrayIconCache(PostTrayIconCompletion);
         _trayIcons.IconUpdated += OnTrayIconUpdated;
         _trayIcons.UpdateSnapshot(_state.Snapshot.TrayApps);
-        if (preview) Text = "MacMakeover Menu Bar Preview";
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
@@ -266,7 +274,7 @@ internal sealed class MenuBarForm : Form
         TopMost = true;
         DoubleBuffered = true;
         BackColor = Color.FromArgb(24, 27, 32);
-        Text = $"MacMakeover Menu Bar ({screen.DeviceName})";
+        Text = preview ? "MacMakeover Menu Bar Preview" : $"MacMakeover Menu Bar ({screen.DeviceName})";
         _taskbarCreatedMessage = NativeMethods.RegisterWindowMessage("TaskbarCreated");
         Location = preview
             ? new Point(screen.Bounds.Left, screen.Bounds.Top + 80)
@@ -293,6 +301,7 @@ internal sealed class MenuBarForm : Form
         MouseLeave += (_, _) =>
         {
             _hovered = null;
+            _usageTooltipActive = false;
             _hoveredTrayKey = null;
             _trayOverflowHovered = false;
             _toolTip.SetToolTip(this, string.Empty);
@@ -315,6 +324,7 @@ internal sealed class MenuBarForm : Form
             {
                 RegisterAppBar();
                 _ = ReassertAppBarAfterStartupAsync();
+                _ = ObserveDockModeAsync();
             }
             EnsureTopmost();
             AppLog.Write($"Shown {_screen.DeviceName} preview={_preview} bounds={Bounds} dpi={DeviceDpi}");
@@ -570,14 +580,17 @@ internal sealed class MenuBarForm : Form
     /// intentionally a preview-only path: it never creates a window handle, registers
     /// an AppBar, or moves a desktop window.
     /// </summary>
-    internal static Bitmap RenderOffscreen(SystemSnapshot snapshot, int width, float visualScale)
+    internal static Bitmap RenderOffscreen(SystemSnapshot snapshot, int width, float visualScale,
+        DockMode mode = DockMode.Dock, Action<IReadOnlyList<Rectangle>>? inspectHits = null,
+        Action<IReadOnlyList<TelemetryKind>>? inspectProviderHits = null)
     {
         var screen = Screen.PrimaryScreen ?? Screen.AllScreens.FirstOrDefault()
             ?? throw new InvalidOperationException("No display is available for offscreen rendering.");
         using var state = new SystemStateProvider();
         using var form = new MenuBarForm(screen, state, preview: true, previewPower: null)
         {
-            _renderScaleOverride = Math.Max(1F, visualScale)
+            _renderScaleOverride = Math.Max(1F, visualScale),
+            _dockMode = new DockModeStatus(mode, false)
         };
         form.Width = Math.Max(1, width);
         form.Height = form.Scale(LogicalHeight);
@@ -588,6 +601,11 @@ internal sealed class MenuBarForm : Form
         {
             using var graphics = Graphics.FromImage(bitmap);
             form.RenderFrame(graphics, snapshot);
+            inspectHits?.Invoke(form._hits.Select(hit => hit.Bounds)
+                .Concat(form._trayHits.Select(hit => hit.Bounds))
+                .Concat(form._trayOverflowBounds is { } overflow ? new[] { overflow } : [])
+                .ToArray());
+            inspectProviderHits?.Invoke(form._usageTooltips.Select(hit => hit.Kind).ToArray());
             return bitmap;
         }
         catch
@@ -618,7 +636,14 @@ internal sealed class MenuBarForm : Form
 
         if (_typography is null) return;
 
+        if (snapshot.AiHidden && _usageTooltipActive)
+        {
+            _toolTip.Hide(this);
+            _toolTip.SetToolTip(this, string.Empty);
+            _usageTooltipActive = false;
+        }
         _hits.Clear();
+        _usageTooltips.Clear();
         _trayHits.Clear();
         _trayOverflowBounds = null;
         _trayOverflowApps = [];
@@ -645,7 +670,8 @@ internal sealed class MenuBarForm : Form
         x = appleRect.Right + Scale(3);
 
         var preferredMaxWidth = Math.Min(Scale(240), Math.Max(Scale(24), Width / 5));
-        var availableWidth = Math.Max(1, Width - x - Scale(8));
+        var availableWidth = Math.Max(1, Width - x - Scale(8) -
+            (_clockCompactSlotWidth + _dockModeSlotWidth + Scale(140 + 20 + 18)));
         var maxWidth = Math.Max(1, Math.Min(preferredMaxWidth, availableWidth));
         var appSize = TextRenderer.MeasureText(snapshot.ActiveApp, _semiboldFont, new Size(maxWidth, Height),
             TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
@@ -668,10 +694,9 @@ internal sealed class MenuBarForm : Form
         var now = DateTime.Now;
         var dateText = now.ToString("ddd d MMM HH:mm");
         var dateWidth = _clockFullSlotWidth;
-        var trailingControlsWidth = Scale(28) + Scale(28) + Scale(27) + Scale(29);
+        var trailingControlsWidth = Scale(28) + Scale(28) + Scale(27) + Scale(29) + _dockModeSlotWidth;
         var projectedNetworkLeft = x - dateWidth - trailingControlsWidth;
-        if (snapshot.TrayApps.Count > 0 &&
-            projectedNetworkLeft - (leftEnd + Scale(8)) < Scale(20))
+        if (projectedNetworkLeft - (leftEnd + Scale(8)) < Scale(20))
         {
             // Preserve a reachable tray-overflow control on compact/high-DPI bars with
             // a genuinely shorter clock slot while keeping width stable within each mode.
@@ -683,6 +708,7 @@ internal sealed class MenuBarForm : Form
         x = DrawRightItem(graphics, x, "\uE767", _iconFont, BarAction.Volume, Scale(28));
         x = DrawRightItem(graphics, x, "\uE702", _iconFont, BarAction.Bluetooth, Scale(27));
         x = DrawRightItem(graphics, x, ConnectionGlyph(snapshot.Connection), _iconFont, BarAction.Network, Scale(29));
+        x = DrawRightItem(graphics, x, DockModeLabel(_dockMode), _textFont, BarAction.WindowsTray, _dockModeSlotWidth);
 
         var trayLeftBoundary = leftEnd + Scale(8);
         if (snapshot.TrayApps.Count > 0 && x - trayLeftBoundary < Scale(20))
@@ -803,52 +829,26 @@ internal sealed class MenuBarForm : Form
         var available = rightStart - leftEnd - Scale(16);
         if (available <= 0) return;
 
-        var candidates = new[]
-        {
-            new[]
-            {
-                new TelemetrySegment(TelemetryKind.Cpu, $"{snapshot.CpuPercent}%"),
-                new TelemetrySegment(TelemetryKind.Memory, $"{snapshot.UsedMemoryGb:0}/{snapshot.TotalMemoryGb:0} GB"),
-                new TelemetrySegment(TelemetryKind.Network, $"\u2193{FormatRate(snapshot.DownloadBytesPerSecond)} \u2191{FormatRate(snapshot.UploadBytesPerSecond)}"),
-                new TelemetrySegment(TelemetryKind.Codex, snapshot.AiUsage.Codex.RenderedText),
-                new TelemetrySegment(TelemetryKind.Claude, snapshot.AiUsage.Claude.RenderedText),
-                new TelemetrySegment(TelemetryKind.Grok, snapshot.AiUsage.Grok.RenderedText),
-                new TelemetrySegment(TelemetryKind.Gemini, snapshot.AiUsage.Gemini.RenderedText)
-            },
-            new[]
-            {
-                new TelemetrySegment(TelemetryKind.Cpu, $"{snapshot.CpuPercent}%"),
-                new TelemetrySegment(TelemetryKind.Memory, $"{snapshot.UsedMemoryGb:0}/{snapshot.TotalMemoryGb:0} GB"),
-                new TelemetrySegment(TelemetryKind.Codex, snapshot.AiUsage.Codex.RenderedText),
-                new TelemetrySegment(TelemetryKind.Claude, snapshot.AiUsage.Claude.RenderedText),
-                new TelemetrySegment(TelemetryKind.Grok, snapshot.AiUsage.Grok.RenderedText),
-                new TelemetrySegment(TelemetryKind.Gemini, snapshot.AiUsage.Gemini.RenderedText)
-            },
-            new[]
-            {
-                new TelemetrySegment(TelemetryKind.Cpu, $"{snapshot.CpuPercent}%"),
-                new TelemetrySegment(TelemetryKind.Memory, $"{snapshot.UsedMemoryGb:0}G"),
-                new TelemetrySegment(TelemetryKind.Codex, snapshot.AiUsage.Codex.RenderedText),
-                new TelemetrySegment(TelemetryKind.Claude, snapshot.AiUsage.Claude.RenderedText),
-                new TelemetrySegment(TelemetryKind.Grok, snapshot.AiUsage.Grok.RenderedText),
-                new TelemetrySegment(TelemetryKind.Gemini, snapshot.AiUsage.Gemini.RenderedText)
-            },
-            new[]
-            {
-                new TelemetrySegment(TelemetryKind.Cpu, $"{snapshot.CpuPercent}%"),
-                new TelemetrySegment(TelemetryKind.Codex, snapshot.AiUsage.Codex.RenderedText),
-                new TelemetrySegment(TelemetryKind.Claude, snapshot.AiUsage.Claude.RenderedText),
-                new TelemetrySegment(TelemetryKind.Grok, snapshot.AiUsage.Grok.RenderedText),
-                new TelemetrySegment(TelemetryKind.Gemini, snapshot.AiUsage.Gemini.RenderedText)
-            },
-            new[]
-            {
-                new TelemetrySegment(TelemetryKind.Codex, snapshot.AiUsage.Codex.RenderedText),
-                new TelemetrySegment(TelemetryKind.Claude, snapshot.AiUsage.Claude.RenderedText),
-                new TelemetrySegment(TelemetryKind.Grok, snapshot.AiUsage.Grok.RenderedText),
-                new TelemetrySegment(TelemetryKind.Gemini, snapshot.AiUsage.Gemini.RenderedText)
-            }
-        };
+        var cpu = new TelemetrySegment(TelemetryKind.Cpu, $"{snapshot.CpuPercent}%");
+        var memory = new TelemetrySegment(TelemetryKind.Memory, $"{snapshot.UsedMemoryGb:0}/{snapshot.TotalMemoryGb:0} GB");
+        var compactMemory = new TelemetrySegment(TelemetryKind.Memory, $"{snapshot.UsedMemoryGb:0}G");
+        var network = new TelemetrySegment(TelemetryKind.Network,
+            $"\u2193{FormatRate(snapshot.DownloadBytesPerSecond)} \u2191{FormatRate(snapshot.UploadBytesPerSecond)}");
+        TelemetrySegment[] providers = snapshot.AiHidden ? [] :
+        [
+            new(TelemetryKind.Codex, snapshot.AiUsage.Codex.RenderedText),
+            new(TelemetryKind.Claude, snapshot.AiUsage.Claude.RenderedText),
+            new(TelemetryKind.Grok, snapshot.AiUsage.Grok.RenderedText),
+            new(TelemetryKind.Gemini, snapshot.AiUsage.Gemini.RenderedText)
+        ];
+        TelemetrySegment[][] candidates =
+        [
+            [cpu, memory, network, .. providers],
+            [cpu, memory, .. providers],
+            [cpu, compactMemory, .. providers],
+            [cpu, .. providers],
+            providers
+        ];
         var battery = PowerSourceLabel(snapshot);
         var powerMode = PowerModeLabel(snapshot.PowerMode);
         // Keep a permanent slot between the battery and its label so AC status never
@@ -879,6 +879,10 @@ internal sealed class MenuBarForm : Form
             var segment = segments[index];
             var width = MeasureTelemetry(segment);
             DrawTelemetry(graphics, segment, new Rectangle(x, 0, width, Height));
+            if (IsProviderUsage(segment.Kind))
+            {
+                _usageTooltips.Add((new Rectangle(x, 0, width, Height), segment.Kind));
+            }
             x += width;
             var hasNext = index + 1 < segments.Length;
             var groupBoundary = hasNext && IsTelemetryGroupBoundary(segment.Kind, segments[index + 1].Kind);
@@ -908,8 +912,10 @@ internal sealed class MenuBarForm : Form
     }
 
     private static bool IsTelemetryGroupBoundary(TelemetryKind previous, TelemetryKind next) =>
-        previous is not (TelemetryKind.Codex or TelemetryKind.Claude or TelemetryKind.Grok or TelemetryKind.Gemini) &&
-        next is TelemetryKind.Codex or TelemetryKind.Claude or TelemetryKind.Grok or TelemetryKind.Gemini;
+        !IsProviderUsage(previous) && IsProviderUsage(next);
+
+    private static bool IsProviderUsage(TelemetryKind kind) =>
+        kind is TelemetryKind.Codex or TelemetryKind.Claude or TelemetryKind.Grok or TelemetryKind.Gemini;
 
     internal static int SelectTelemetryCandidateIndex(
         IReadOnlyList<int> candidateWidths,
@@ -949,9 +955,7 @@ internal sealed class MenuBarForm : Form
     };
 
     private static int TelemetryIconSize(TelemetryKind kind) =>
-        kind is TelemetryKind.Codex or TelemetryKind.Claude or TelemetryKind.Grok or TelemetryKind.Gemini
-            ? LogicalProviderIconSize
-            : LogicalTelemetryIconSize;
+        IsProviderUsage(kind) ? LogicalProviderIconSize : LogicalTelemetryIconSize;
 
     private void DrawTelemetry(Graphics graphics, TelemetrySegment segment, Rectangle area)
     {
@@ -1341,11 +1345,13 @@ internal sealed class MenuBarForm : Form
         BarAction.ControlCenter => "Open Control Center",
         BarAction.Notifications => "Open notifications",
         BarAction.Calendar => "Open calendar",
+        BarAction.WindowsTray => "Show the Windows taskbar and notification icons",
         _ => "Open control"
     };
 
     private void OnMouseMove(object? sender, MouseEventArgs e)
     {
+        _usageTooltipActive = false;
         if (IsShowDesktopCorner(e.Location, ClientSize, Scale(LogicalCornerHitSize)))
         {
             if (_toolTip.GetToolTip(this) == "Show desktop") return;
@@ -1384,14 +1390,51 @@ internal sealed class MenuBarForm : Form
         }
         var hovered = _hits.FirstOrDefault(hit => hit.Bounds.Contains(e.Location)).Action;
         BarAction? next = _hits.Any(hit => hit.Bounds.Contains(e.Location)) ? hovered : null;
+        var usageHit = _usageTooltips.FirstOrDefault(hit => hit.Bounds.Contains(e.Location));
+        // Reset dates and failure reasons can change without changing the painted
+        // percentage. Read the current snapshot when hovered, not the last paint.
+        string? usageTooltip = null;
+        if (usageHit.Bounds.Contains(e.Location))
+        {
+            var current = _state.Snapshot;
+            if (!current.AiHidden) usageTooltip = ProviderTooltip(usageHit.Kind, current.AiUsage);
+        }
+        _usageTooltipActive = usageTooltip is not null;
+        var tooltip = usageTooltip ?? (next == BarAction.WindowsTray
+            ? _dockModeCommandPending || _dockMode?.Transitioning == true
+                ? "Switching taskbar mode…"
+                : _dockMode?.Error ?? (_dockMode?.Mode == DockMode.NativeTaskbar
+                    ? "Hide the Windows taskbar and restore the Dock"
+                    : ActionTooltip(BarAction.WindowsTray))
+            : next is { } action ? ActionTooltip(action) : string.Empty);
         if (_hovered == next && _hoveredTrayKey is null && !_trayOverflowHovered &&
-            _toolTip.GetToolTip(this) != "Show desktop") return;
+            _toolTip.GetToolTip(this) == tooltip) return;
         _hovered = next;
         _hoveredTrayKey = null;
         _trayOverflowHovered = false;
-        _toolTip.SetToolTip(this, next is { } action ? ActionTooltip(action) : string.Empty);
+        _toolTip.SetToolTip(this, tooltip);
         Cursor = next is null ? Cursors.Default : Cursors.Hand;
         Invalidate();
+    }
+
+    private static string? ProviderTooltip(TelemetryKind kind, AiProviderUsageSnapshot snapshot)
+    {
+        var (name, usage) = kind switch
+        {
+            TelemetryKind.Codex => ("Codex", snapshot.Codex),
+            TelemetryKind.Claude => ("Claude", snapshot.Claude),
+            TelemetryKind.Grok => ("Grok", snapshot.Grok),
+            TelemetryKind.Gemini => ("AGY Gemini", snapshot.Gemini),
+            _ => (string.Empty, (AiProviderUsageValue?)null)
+        };
+        if (usage is null) return null;
+        if (!usage.Available) return $"{name}: {usage.UnavailableReason}";
+        var text = $"{name}: {usage.RenderedText} of weekly allowance used; resets {usage.WindowResetAtUtc?.ToLocalTime():g}";
+        if (usage.IsStale)
+            text += $"; last updated {usage.LastUpdatedAtUtc?.ToLocalTime():g}";
+        if (!string.IsNullOrWhiteSpace(usage.UnavailableReason))
+            text += $"; {usage.UnavailableReason}";
+        return text;
     }
 
     private void OnMouseUp(object? sender, MouseEventArgs e)
@@ -1420,10 +1463,13 @@ internal sealed class MenuBarForm : Form
                 if (e.Button == MouseButtons.Right)
                 {
                     var screenPoint = PointToScreen(e.Location);
-                    TrayAppLauncher.TryShowContextMenu(trayHit.App, screenPoint);
+                    if (TrayAppLauncher.PrefersNativeMenu(trayHit.App))
+                        TryOpenTrayApp(trayHit.App, screenPoint);
+                    else
+                        ShowNativeTrayAccessMenu(screenPoint);
                 }
                 else
-                    TrayAppLauncher.Activate(trayHit.App);
+                    TryOpenTrayApp(trayHit.App, PointToScreen(e.Location));
             }
             catch (Exception ex) { AppLog.Write($"Tray app activation failed for {trayHit.App.Name}: {ex.Message}"); }
             return;
@@ -1436,6 +1482,9 @@ internal sealed class MenuBarForm : Form
             .FirstOrDefault();
         switch (hit)
         {
+            case BarAction.WindowsTray:
+                _ = SwitchDockModeAsync(null);
+                break;
             case BarAction.Apple:
                 MenuRouter.Send("apple");
                 break;
@@ -1471,14 +1520,7 @@ internal sealed class MenuBarForm : Form
             ReleaseOverflowItemImages();
             _trayOverflowMenu.Dispose();
         }
-        var menu = new ContextMenuStrip
-        {
-            ShowImageMargin = true,
-            ShowCheckMargin = false,
-            BackColor = Color.FromArgb(30, 34, 40),
-            ForeColor = Color.FromArgb(238, 241, 245),
-            Renderer = new ToolStripProfessionalRenderer(new OverflowMenuColorTable())
-        };
+        var menu = CreateDarkTrayMenu(showImageMargin: true);
         _trayOverflowMenu = menu;
         menu.Closed += (_, _) =>
         {
@@ -1501,40 +1543,25 @@ internal sealed class MenuBarForm : Form
             appItem.ForeColor = menu.ForeColor;
             _trayOverflowItems[app.Key] = appItem;
             SetOverflowItemImage(appItem, _trayIcons.Get(app));
-            var openItem = new ToolStripMenuItem("Open")
+            var openItem = new ToolStripMenuItem(TrayAppLauncher.PrefersNativeMenu(app) ? "Open menu" : "Open")
             {
                 BackColor = menu.BackColor,
                 ForeColor = menu.ForeColor
             };
-            openItem.Click += (_, _) => TryActivateTrayApp(app);
+            openItem.Click += (_, _) => OpenOverflowTrayApp(app);
             appItem.DropDownItems.Add(openItem);
 
-            TrayAppLauncher.ContextMenuDispatch dispatch;
-            try
+            if (!TrayAppLauncher.PrefersNativeMenu(app))
             {
-                dispatch = TrayAppLauncher.GetContextMenuDispatch(app);
-            }
-            catch
-            {
-                dispatch = TrayAppLauncher.ContextMenuDispatch.Unavailable;
-            }
-
-            if (dispatch != TrayAppLauncher.ContextMenuDispatch.Unavailable)
-            {
-                var nativeItem = new ToolStripMenuItem("Show native menu");
-                nativeItem.Click += (_, _) =>
+                var nativeItem = new ToolStripMenuItem("Show in Windows tray")
                 {
-                    var anchor = PointToScreen(new Point(
-                        _trayOverflowBounds?.Left ?? 0,
-                        Height));
-                    try
-                    {
-                        TrayAppLauncher.TryShowContextMenu(app, anchor);
-                    }
-                    catch (Exception ex)
-                    {
-                        AppLog.Write($"Tray overflow native menu failed for {app.Name}: {ex.Message}");
-                    }
+                    BackColor = menu.BackColor,
+                    ForeColor = menu.ForeColor
+                };
+                nativeItem.Click += async (_, _) =>
+                {
+                    menu.Close();
+                    await SwitchDockModeAsync(DockMode.NativeTaskbar);
                 };
                 appItem.DropDownItems.Add(nativeItem);
             }
@@ -1548,16 +1575,143 @@ internal sealed class MenuBarForm : Form
         }
     }
 
-    private static void TryActivateTrayApp(TrayAppSnapshot app)
+    private void OpenOverflowTrayApp(TrayAppSnapshot app)
     {
+        var anchor = PointToScreen(new Point(_trayOverflowBounds?.Left ?? 0, Height));
+        // Finish dismissing our ToolStrip before the other process opens its
+        // native popup; otherwise ToolStrip focus cleanup can dismiss that popup.
+        _trayOverflowMenu?.Close();
+        BeginInvoke(new Action(() =>
+        {
+            if (!IsDisposed && !Disposing) TryOpenTrayApp(app, anchor);
+        }));
+    }
+
+    private async void TryOpenTrayApp(TrayAppSnapshot app, Point anchor)
+    {
+        if (!_pendingTrayActions.Add(app.Key)) return;
         try
         {
-            TrayAppLauncher.Activate(app);
+            var result = await TrayAppLauncher.OpenAsync(app, anchor,
+                () => SwitchDockModeAsync(DockMode.NativeTaskbar), _lifetimeCts.Token);
+            AppLog.Write($"Tray action {app.Name} ({app.Key}): {result.Outcome}; {result.Error}");
+            if (!result.Succeeded) ShowActionFeedback(result.Error ?? $"Could not open {app.Name}.", anchor);
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            AppLog.Write($"Tray overflow activation failed for {app.Name}: {ex.Message}");
+            AppLog.Write($"Tray activation failed for {app.Name}: {ex.Message}");
+            ShowActionFeedback($"Could not open {app.Name}. Please try again.", anchor);
         }
+        finally { _pendingTrayActions.Remove(app.Key); }
+    }
+
+    internal static string DockModeLabel(DockModeStatus? status) =>
+        status?.Mode == DockMode.NativeTaskbar ? "Back to Dock" : "Windows tray";
+
+    private async Task ObserveDockModeAsync()
+    {
+        var token = _lifetimeCts.Token;
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                if (!_dockModeCommandPending)
+                {
+                    var revision = _dockModeRevision;
+                    var status = await DockModeClient.GetStatusAsync(token);
+                    if (revision == _dockModeRevision && !_dockModeCommandPending && !IsDisposed)
+                        ApplyDockModeStatus(status);
+                }
+                await Task.Delay(TimeSpan.FromSeconds(2), token);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { AppLog.Write($"Dock mode observation stopped: {ex.Message}"); }
+    }
+
+    private void ApplyDockModeStatus(DockModeStatus status)
+    {
+        _dockMode = ReconcileDockModeStatus(_dockMode, status);
+        Invalidate();
+    }
+
+    internal static DockModeStatus ReconcileDockModeStatus(DockModeStatus? previous, DockModeStatus observed) =>
+        observed.IsReachable ? observed : observed with { Mode = previous?.Mode ?? DockMode.Dock };
+
+    internal static bool CanRequestDockMode(DockModeStatus status) => status.IsReachable && !status.Transitioning;
+
+    private async Task<bool> SwitchDockModeAsync(DockMode? requestedMode)
+    {
+        if (_dockModeCommandPending || IsDisposed) return false;
+        _dockModeCommandPending = true;
+        _dockModeRevision++;
+        Invalidate();
+        try
+        {
+            var token = _lifetimeCts.Token;
+            var status = await DockModeClient.GetStatusAsync(token);
+            if (IsDisposed) return false;
+            ApplyDockModeStatus(status);
+            if (!CanRequestDockMode(status))
+            {
+                ShowActionFeedback(status.Error ?? "The taskbar is switching. Please try again.");
+                return false;
+            }
+            var target = requestedMode ?? (status.Mode == DockMode.Dock ? DockMode.NativeTaskbar : DockMode.Dock);
+            status = await DockModeClient.SetModeAsync(target, token);
+            if (IsDisposed) return false;
+            ApplyDockModeStatus(status);
+            var succeeded = status.IsReachable && status.Error is null && !status.Transitioning && status.Mode == target;
+            if (!succeeded) ShowActionFeedback(status.Error ?? "The taskbar could not switch. Please try again.");
+            return succeeded;
+        }
+        catch (OperationCanceledException) { return false; }
+        catch (Exception ex)
+        {
+            AppLog.Write($"Dock mode command failed: {ex.Message}");
+            ShowActionFeedback("The Dock is unavailable. Please try again.");
+            return false;
+        }
+        finally
+        {
+            _dockModeCommandPending = false;
+            if (!IsDisposed) Invalidate();
+        }
+    }
+
+    private void ShowActionFeedback(string message, Point? screenAnchor = null)
+    {
+        if (IsDisposed || Disposing || !IsHandleCreated) return;
+        var anchor = screenAnchor is { } point ? PointToClient(point) :
+            _hits.FirstOrDefault(hit => hit.Action == BarAction.WindowsTray).Bounds.Location;
+        _toolTip.Show(message, this, Math.Clamp(anchor.X, 0, Math.Max(0, Width - 1)), Height, 5000);
+    }
+
+    private static ContextMenuStrip CreateDarkTrayMenu(bool showImageMargin) =>
+        new()
+        {
+            ShowImageMargin = showImageMargin,
+            ShowCheckMargin = false,
+            BackColor = Color.FromArgb(30, 34, 40),
+            ForeColor = Color.FromArgb(238, 241, 245),
+            Renderer = new ToolStripProfessionalRenderer(new OverflowMenuColorTable())
+        };
+
+    private void ShowNativeTrayAccessMenu(Point anchor)
+    {
+        ReleaseOverflowItemImages();
+        _trayOverflowMenu?.Dispose();
+        var menu = CreateDarkTrayMenu(showImageMargin: false);
+        _trayOverflowMenu = menu;
+        var item = new ToolStripMenuItem("Show in Windows tray")
+        {
+            BackColor = menu.BackColor,
+            ForeColor = menu.ForeColor
+        };
+        item.Click += async (_, _) => { menu.Close(); await SwitchDockModeAsync(DockMode.NativeTaskbar); };
+        menu.Items.Add(item);
+        menu.Show(anchor);
     }
 
     internal static bool IsShowDesktopCorner(Point location, Size clientSize, int hitSize) =>
@@ -1565,15 +1719,21 @@ internal sealed class MenuBarForm : Form
         (location.X >= 0 && location.X < hitSize ||
          location.X >= clientSize.Width - hitSize && location.X < clientSize.Width);
 
+    private static readonly VolumeStepQueue VolumeSteps = new(
+        delta => CoreAudioVolume.AdjustMasterVolume(delta, AppLog.Write),
+        exception => AppLog.Write("Volume adjustment failed: " + exception.Message));
+
+    internal static float WheelDeltaToVolumeDelta(int wheelDelta) =>
+        wheelDelta == 0 ? 0f : (wheelDelta / 120f) * 0.02f;
+
     private void OnMouseWheel(object? sender, MouseEventArgs e)
     {
+        if (e.Delta == 0) return;
         var hit = _hits.Where(item => item.Bounds.Contains(e.Location))
             .Select(item => (BarAction?)item.Action)
             .FirstOrDefault();
         if (hit != BarAction.Volume) return;
-        var foreground = NativeMethods.GetForegroundWindow();
-        var command = e.Delta > 0 ? NativeMethods.AppCommandVolumeUp : NativeMethods.AppCommandVolumeDown;
-        NativeMethods.SendMessage(foreground, NativeMethods.WmAppCommand, foreground, (IntPtr)(command << 16));
+        _ = VolumeSteps.Enqueue(WheelDeltaToVolumeDelta(e.Delta));
     }
 
     private void EnsureTopmost()
@@ -1654,7 +1814,7 @@ internal sealed class MenuBarForm : Form
     private void ConfigureTypography()
     {
         _typography?.Dispose();
-        var opticalScale = 1F + ((VisualScale / DpiScale) - 1F) * 0.3F;
+        var opticalScale = ComputeTypographyOpticalScale(VisualScale, DpiScale);
         _typography = new Typography(opticalScale);
         _textFont = _typography.Text;
         _semiboldFont = _typography.Emphasis;
@@ -1662,6 +1822,8 @@ internal sealed class MenuBarForm : Form
         _iconFont = _typography.Icon;
         _clockFullSlotWidth = MeasureClockSlotWidth("ddd d MMM HH:mm", _textFont);
         _clockCompactSlotWidth = MeasureClockSlotWidth("HH:mm", _textFont);
+        _dockModeSlotWidth = new[] { "Windows tray", "Back to Dock" }
+            .Max(text => TextRenderer.MeasureText(text, _textFont, Size.Empty, TextFormatFlags.NoPadding).Width) + Scale(16);
         AppLog.Write($"Typography {_screen.DeviceName} text={_textFont.Name}; emphasis={_semiboldFont.Name}; telemetry={_smallFont.Name}; dpi={DeviceDpi}; visualScale={VisualScale:0.##}");
     }
 
@@ -1732,6 +1894,14 @@ internal static class MenuRouter
 {
     private const string PipeName = "MacMakeover.MenuHost";
     private const string SessionPipeMarker = ".Session.";
+    private static readonly MenuCommandDispatcher Dispatcher = new(
+        SendCoreAsync,
+        exception => AppLog.Write("Menu command failed: " + exception.Message));
+
+    static MenuRouter()
+    {
+        Application.ApplicationExit += (_, _) => Dispatcher.Dispose();
+    }
 
     internal static string PipeNameForSession(int sessionId) => $"{PipeName}{SessionPipeMarker}{sessionId}";
 
@@ -1751,43 +1921,65 @@ internal static class MenuRouter
 
     public static void Send(string command)
     {
-        try
-        {
-            using var client = new NamedPipeClientStream(
-                ".",
-                CurrentSessionPipeName,
-                PipeDirection.Out,
-                PipeOptions.CurrentUserOnly);
-            client.Connect(120);
-            using var writer = new StreamWriter(client, Encoding.UTF8) { AutoFlush = true };
-            writer.WriteLine(command);
-            return;
-        }
-        catch
-        {
-            // Start the resident host only when its pipe is genuinely unavailable.
-        }
+        if (!Dispatcher.TryEnqueue(command))
+            AppLog.Write("Menu command queue is full or stopping; ignored " + command);
+    }
 
+    private static async Task SendCoreAsync(string command, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (await TrySendToPipeAsync(command, 120, cancellationToken).ConfigureAwait(false)) return;
+
+        cancellationToken.ThrowIfCancellationRequested();
         var host = Path.Combine(AppContext.BaseDirectory, "MacMakeover.MenuHost.exe");
         if (!File.Exists(host))
         {
             host = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "MacMakeover.MenuHost", "MacMakeover.MenuHost.exe"));
         }
-        if (File.Exists(host))
+        if (!File.Exists(host))
+            throw new FileNotFoundException("The native menu host is unavailable.", host);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        // Start only the resident listener. Deliver through the same serialized
+        // pipe path so a later click cannot overtake this first cold-start command.
+        using (var process = Process.Start(new ProcessStartInfo(host)
         {
-            try
-            {
-                Process.Start(new ProcessStartInfo(host, $"--show {command}")
-                {
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                });
-            }
-            catch (Exception ex)
-            {
-                AppLog.Write($"Menu host launch failed for {command}: {ex.Message}");
-            }
+            UseShellExecute = false,
+            CreateNoWindow = true
+        }))
+        {
+            if (process is null) throw new IOException("The native menu host could not be started.");
         }
+
+        if (!await TrySendToPipeAsync(command, 2500, cancellationToken).ConfigureAwait(false))
+            throw new TimeoutException("The native menu host did not become ready for " + command + ".");
+    }
+
+    private static async Task<bool> TrySendToPipeAsync(string command, int connectTimeout, CancellationToken cancellationToken)
+    {
+        using var client = new NamedPipeClientStream(
+            ".",
+            CurrentSessionPipeName,
+            PipeDirection.Out,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        using var requestTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        requestTimeout.CancelAfter(connectTimeout + 500);
+        try
+        {
+            await client.ConnectAsync(connectTimeout, requestTimeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is TimeoutException or IOException ||
+            exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            // No command bytes were written: starting the host and retrying is safe.
+            return false;
+        }
+        // Once writing starts, completion can be ambiguous. Never retry a toggle
+        // such as Show Desktop after a write/flush failure.
+        await client.WriteAsync(Encoding.UTF8.GetBytes(command + "\n"), requestTimeout.Token)
+            .ConfigureAwait(false);
+        await client.FlushAsync(requestTimeout.Token).ConfigureAwait(false);
+        return true;
     }
 
     public static void OpenNotifications()

@@ -58,8 +58,6 @@ New-PwshShortcut "Mac Show Desktop" "-File `"$invoke`" -Action ShowDesktop" "Tog
 New-PwshShortcut "Mac Lock Screen" "-File `"$invoke`" -Action Lock" "Lock Windows."
 New-PwshShortcut "Mac Visual QA" "-File `"$invoke`" -Action VisualQa" "Run mac makeover verification and capture QA screenshots."
 New-PwshShortcut "Archive Seelen Profile" "-File `"$invoke`" -Action Backup" "Refresh the retired Seelen rollback snapshot from this machine."
-New-PwshShortcut "Mac Hot Corners Start" "-File `"$PSScriptRoot\install-hot-corners.ps1`" -StartNow" "Register and start macOS-style hot corners."
-New-PwshShortcut "Mac Hot Corners Stop" "-File `"$PSScriptRoot\stop-hot-corners.ps1`"" "Stop macOS-style hot corners."
 New-ExplorerShortcut "Mac Makeover Folder" $PackageRoot "Open the portable mac makeover package."
 
 Write-Host "Spotlight shortcuts installed under: $programsDir"

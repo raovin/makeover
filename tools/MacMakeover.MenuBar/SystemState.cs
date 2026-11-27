@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text;
+using MacMakeover.Shell;
 using Microsoft.Win32;
 
 namespace MacMakeover.MenuBar;
@@ -40,6 +41,8 @@ internal sealed record SystemSnapshot(
     IReadOnlyList<TrayAppSnapshot> TrayApps,
     AiProviderUsageSnapshot AiUsage)
 {
+    public bool AiHidden { get; init; }
+
     public static SystemSnapshot Empty { get; } = new(
         0, 0, 0, 0, 0, 100, true, false, PowerModeKind.Balanced,
         ConnectionKind.Offline, "Offline", "Finder", [], AiProviderUsageSnapshot.Empty);
@@ -51,7 +54,7 @@ internal sealed class SystemStateProvider : IDisposable
     private readonly System.Threading.Timer _timer;
     private readonly AiProviderUsageCoordinator _aiUsage = new();
     private readonly Dictionary<string, (long Received, long Sent)> _networkSamples = new();
-    private SystemSnapshot _snapshot = SystemSnapshot.Empty;
+    private SystemSnapshot _snapshot = SystemSnapshot.Empty with { AiHidden = AiVisibilityPreference.IsHidden() };
     private DateTime _networkSampledAt = DateTime.UtcNow;
     private ulong _previousIdle;
     private ulong _previousKernel;
@@ -86,13 +89,12 @@ internal sealed class SystemStateProvider : IDisposable
     public void Start()
     {
         if (_disposed || Interlocked.Exchange(ref _started, 1) != 0) return;
-        Poll();
-        if (_disposed) return;
         SubscribeRefreshEvents();
         _aiUsage.Start();
-        // Keep the established telemetry cadence; Changed is suppressed when the
-        // rendered notification token is unchanged so idle CPU stays flat.
-        _timer.Change(1000, 1500);
+        // Run the first sample on the timer thread too: tray metadata reads must
+        // not hold up the UI message loop and its queued AppBar registration.
+        // Keep the established cadence and suppress unchanged rendered state.
+        _timer.Change(0, 1500);
     }
 
     private void SubscribeRefreshEvents()
@@ -154,7 +156,10 @@ internal sealed class SystemStateProvider : IDisposable
                 interfaceName,
                 activeApp,
                 trayApps,
-                aiUsage);
+                aiUsage)
+            {
+                AiHidden = AiVisibilityPreference.IsHidden()
+            };
             var token = BuildRenderedNotificationToken(snapshot, DateTime.Now);
             var raiseChanged = false;
             lock (_gate)
@@ -193,7 +198,7 @@ internal sealed class SystemStateProvider : IDisposable
     /// Pure rendered-state token. Changed fires only when this token differs, so
     /// polling continues at the same cadence without full-bar invalidation on noise.
     /// Includes rendered CPU, rounded memory, FormatRate network buckets, battery/
-    /// power/connection/app/tray identities, rendered provider values, and
+    /// power/connection/app/tray identities, visible provider values, and
     /// minute-resolution clock.
     /// </summary>
     internal static string BuildRenderedNotificationToken(SystemSnapshot snapshot, DateTime localNow)
@@ -202,6 +207,10 @@ internal sealed class SystemStateProvider : IDisposable
             ? string.Empty
             : string.Join('|', snapshot.TrayApps.Select(app =>
                 $"{app.Key}\u001e{app.Name}\u001e{app.ExecutablePath}\u001e{(app.Promoted ? '1' : '0')}\u001e{app.IconSnapshotIdentity}\u001e{app.IconGuid?.ToString("D")}\u001e{app.IconSourceIdentity}"));
+        var providerUsage = snapshot.AiHidden
+            ? "hidden"
+            : string.Join('\u001e', snapshot.AiUsage.Codex.RenderedToken, snapshot.AiUsage.Claude.RenderedToken,
+                snapshot.AiUsage.Grok.RenderedToken, snapshot.AiUsage.Gemini.RenderedToken);
         return string.Join('\u001f',
             snapshot.CpuPercent.ToString(System.Globalization.CultureInfo.InvariantCulture),
             snapshot.UsedMemoryGb.ToString("0", System.Globalization.CultureInfo.InvariantCulture),
@@ -216,10 +225,7 @@ internal sealed class SystemStateProvider : IDisposable
             snapshot.ConnectionName,
             snapshot.ActiveApp,
             trays,
-            snapshot.AiUsage.Codex.RenderedToken,
-            snapshot.AiUsage.Claude.RenderedToken,
-            snapshot.AiUsage.Grok.RenderedToken,
-            snapshot.AiUsage.Gemini.RenderedToken,
+            providerUsage,
             localNow.ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture));
     }
 
@@ -233,18 +239,23 @@ internal sealed class SystemStateProvider : IDisposable
     {
         try
         {
-            var result = onAcPower
+            var configuredResult = onAcPower
                 ? NativeMethods.PowerGetUserConfiguredACPowerMode(out var configured)
                 : NativeMethods.PowerGetUserConfiguredDCPowerMode(out configured);
-            if (result == 0) return ClassifyPowerMode(configured);
-            if (NativeMethods.PowerGetEffectiveOverlayScheme(out var effective) == 0)
-            {
-                return ClassifyPowerMode(effective);
-            }
+            var effectiveResult = NativeMethods.PowerGetEffectiveOverlayScheme(out var effective);
+            return ResolvePowerMode(configured, configuredResult == 0, effective, effectiveResult == 0);
         }
         catch (EntryPointNotFoundException) { }
         catch (DllNotFoundException) { }
         return PowerModeKind.Unknown;
+    }
+
+    internal static PowerModeKind ResolvePowerMode(Guid configured, bool hasConfigured, Guid effective, bool hasEffective)
+    {
+        var effectiveKind = hasEffective ? ClassifyPowerMode(effective) : PowerModeKind.Unknown;
+        if (effectiveKind == PowerModeKind.Saver) return PowerModeKind.Saver;
+        if (hasConfigured) return ClassifyPowerMode(configured);
+        return effectiveKind;
     }
 
     internal static PowerModeKind ClassifyPowerMode(Guid mode)
@@ -327,8 +338,19 @@ internal sealed class SystemStateProvider : IDisposable
                     ? ConnectionKind.Wifi
                     : ConnectionKind.Ethernet;
 
-        var stats = best.GetIPv4Statistics();
-        return (kind, name, stats.BytesReceived, stats.BytesSent);
+        try
+        {
+            var stats = best.GetIPv4Statistics();
+            return (kind, name, stats.BytesReceived, stats.BytesSent);
+        }
+        catch (NetworkInformationException)
+        {
+            return (kind, name, 0, 0);
+        }
+        catch (PlatformNotSupportedException)
+        {
+            return (kind, name, 0, 0);
+        }
     }
 
     private (long Down, long Up) CalculateNetworkRates(string interfaceName, long received, long sent)
@@ -370,29 +392,31 @@ internal sealed class SystemStateProvider : IDisposable
                 return _lastActiveApp;
             }
 
-            var title = process.MainWindowTitle;
             var pid = (int)processId;
             var isFrameHost = processName.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase);
 
-            // Cache friendly metadata by foreground PID. ApplicationFrameHost and other
-            // title-driven packaged apps still recompute when the title changes; a new
-            // PID always refreshes name/description so labels never go stale.
+            // Cache friendly metadata by foreground PID. Skip MainWindowTitle lookups
+            // on non-frame cache hits so steady polling does not enumerate windows.
             if (pid == _cachedForegroundPid &&
                 string.Equals(processName, _cachedProcessName, StringComparison.OrdinalIgnoreCase))
             {
-                if (isFrameHost &&
-                    !string.Equals(title, _cachedFrameHostTitle, StringComparison.Ordinal))
+                if (isFrameHost)
                 {
-                    _cachedFrameHostTitle = title;
-                    _lastActiveApp = FriendlyAppName(processName, title, _cachedExecutableDescription);
+                    var frameTitle = process.MainWindowTitle;
+                    if (!string.Equals(frameTitle, _cachedFrameHostTitle, StringComparison.Ordinal))
+                    {
+                        _cachedFrameHostTitle = frameTitle;
+                        _lastActiveApp = FriendlyAppName(processName, frameTitle, _cachedExecutableDescription);
+                    }
                 }
                 return _lastActiveApp;
             }
 
+            var title = process.MainWindowTitle;
             _cachedForegroundPid = pid;
             _cachedProcessName = processName;
             _cachedExecutableDescription = ReadExecutableDescription(process);
-            _cachedFrameHostTitle = title;
+            _cachedFrameHostTitle = isFrameHost ? title : string.Empty;
             _lastActiveApp = FriendlyAppName(processName, title, _cachedExecutableDescription);
         }
         catch
@@ -423,11 +447,16 @@ internal sealed class SystemStateProvider : IDisposable
     {
         try
         {
+            var executablePath = ProcessExecutablePath.TryRead(process);
+            if (!string.IsNullOrWhiteSpace(executablePath))
+            {
+                return FileVersionInfo.GetVersionInfo(executablePath).FileDescription?.Trim() ?? string.Empty;
+            }
             return process.MainModule?.FileVersionInfo.FileDescription?.Trim() ?? string.Empty;
         }
         catch
         {
-            // Protected and packaged processes can deny MainModule access.
+            // Protected and packaged processes can deny MainModule/file metadata access.
             return string.Empty;
         }
     }

@@ -14,6 +14,9 @@ $desktopPath = 'Registry::HKEY_CURRENT_USER\Control Panel\Desktop'
 $allowedWallpaperRoot = [IO.Path]::GetFullPath((Join-Path $env:WINDIR 'web\wallpaper'))
 
 function Write-GuardLog([string]$Message) {
+  if ((Test-Path -LiteralPath $logPath) -and (Get-Item -LiteralPath $logPath).Length -gt (512 * 1024)) {
+    Move-Item -LiteralPath $logPath -Destination ($logPath + '.previous') -Force
+  }
   [IO.File]::AppendAllText(
     $logPath,
     ('{0:o} {1}{2}' -f (Get-Date), $Message, [Environment]::NewLine),
@@ -73,19 +76,33 @@ try {
     $changed = $true
   }
 
-  Set-ItemProperty -LiteralPath $desktopPath -Name WallPaper -Value $managedWallpaper
-  Set-ItemProperty -LiteralPath $desktopPath -Name WallpaperStyle -Value '10'
-  Set-ItemProperty -LiteralPath $desktopPath -Name TileWallpaper -Value '0'
+  $desktop = Get-ItemProperty -LiteralPath $desktopPath -ErrorAction SilentlyContinue
+  $currentDesktopWallpaper = if ($desktop -and $desktop.PSObject.Properties['WallPaper']) { [string]$desktop.WallPaper } else { '' }
+  $currentDesktopStyle = if ($desktop -and $desktop.PSObject.Properties['WallpaperStyle']) { [string]$desktop.WallpaperStyle } else { '' }
+  $currentDesktopTile = if ($desktop -and $desktop.PSObject.Properties['TileWallpaper']) { [string]$desktop.TileWallpaper } else { '' }
+  $desktopChanged = -not $desktop -or
+    $currentDesktopWallpaper -ne $managedWallpaper -or
+    $currentDesktopStyle -ne '10' -or
+    $currentDesktopTile -ne '0'
+  if ($desktopChanged) {
+    Set-ItemProperty -LiteralPath $desktopPath -Name WallPaper -Value $managedWallpaper
+    Set-ItemProperty -LiteralPath $desktopPath -Name WallpaperStyle -Value '10'
+    Set-ItemProperty -LiteralPath $desktopPath -Name TileWallpaper -Value '0'
+  }
 
-  Add-Type -TypeDefinition @'
+  if (-not ('NativeWallpaperRefresh' -as [type])) {
+    Add-Type -TypeDefinition @'
 using System.Runtime.InteropServices;
 public static class NativeWallpaperRefresh {
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern bool SystemParametersInfo(int action, int param, string value, int flags);
 }
 '@
-  if (-not [NativeWallpaperRefresh]::SystemParametersInfo(20, 0, $managedWallpaper, 3)) {
-    throw "Wallpaper refresh failed with Win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())."
+  }
+  if ($changed -or $desktopChanged) {
+    if (-not [NativeWallpaperRefresh]::SystemParametersInfo(20, 0, $managedWallpaper, 3)) {
+      throw "Wallpaper refresh failed with Win32 error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())."
+    }
   }
 
   if ($changed) { Write-GuardLog 'Reconciled managed wallpaper policy to Fill.' }

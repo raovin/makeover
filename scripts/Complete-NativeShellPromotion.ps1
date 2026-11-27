@@ -56,6 +56,13 @@ Start-Sleep -Seconds 2
 if (-not (Get-NativeShellCurrentSessionProcess -ProcessName 'explorer')) { Start-Process explorer.exe }
 Start-Sleep -Seconds 4
 
+if (-not $prepared.PSObject.Properties['deploymentFileHashes']) {
+  throw 'Prepared deployment has no full file verification set; tasks remain disabled.'
+}
+$expectedFiles = [ordered]@{}
+foreach ($property in $prepared.deploymentFileHashes.PSObject.Properties) { $expectedFiles[$property.Name] = $property.Value }
+Assert-NativeShellDeploymentFiles -DeploymentRoot $deploymentRoot -ExpectedFiles $expectedFiles
+Restore-NativeShellTaskEnabledState -DeploymentRoot $deploymentRoot -States @{} -EnableAll
 Start-NativeShellTasks -DeploymentRoot $deploymentRoot
 Start-Sleep -Seconds 6
 

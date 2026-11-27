@@ -3,12 +3,18 @@ param()
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'NativeShellTasks.ps1')
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $manifestPath = Join-Path $repoRoot 'config\native-taskbar-pins.json'
 $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-$taskband = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband'
-$taskbandText = [Text.Encoding]::Unicode.GetString(@($taskband.Favorites) + @($taskband.FavoritesResolve))
+$taskband = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband' -ErrorAction SilentlyContinue
+$taskbandText = ''
+foreach ($valueName in @('Favorites', 'FavoritesResolve')) {
+  $binaryPins = Get-NativeShellOptionalProperty $taskband $valueName
+  if ($binaryPins -is [byte[]]) { $taskbandText += [Text.Encoding]::Unicode.GetString($binaryPins) }
+  elseif ($null -ne $binaryPins) { Write-Warning "Taskband $valueName is not binary; verifying pins through shortcuts instead." }
+}
 $shortcutRoot = Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'
 $results = foreach ($pin in $manifest.pins) {
   $foundInTaskband = @($pin.taskbandPatterns | Where-Object {

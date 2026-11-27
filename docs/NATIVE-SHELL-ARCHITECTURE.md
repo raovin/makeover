@@ -33,8 +33,10 @@ The current visual target is captured in
 - Center: CPU, RAM, best-route network throughput, explicit battery/charging
   source, and the active Windows AC/DC power mode.
 - Right: every live notification-area app extra, actual connection type, Bluetooth,
-  volume, Control Center, date, and bell. Tray-first apps stay out of the dock, use
-  their real registered icon, and activate directly from the menu bar.
+  volume, Control Center, date, bell, and Windows tray access. Tray-first apps use
+  their real registered icon. Tailscale and Awake retain their dedicated native
+  menus; other apps use the shared window resolver. An app with no available window
+  opens native-tray access. A failed focus request shows feedback.
 - Segoe UI Variable Text and its native semibold face render every text cluster on
   one baseline. Native hinting keeps the 100% external display as crisp as the
   150% laptop panel; geometry and type receive separate optical scaling.
@@ -89,15 +91,34 @@ the taskbar, and `Win+D`.
 
 `tools/MacMakeover.Dock` is an owner-drawn, per-monitor WinForms surface. It uses
 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, so it cannot take focus and never appears in
-Alt+Tab. It does not install keyboard or mouse hooks.
+Alt+Tab. It does not install keyboard hooks or replace Windows task switching.
 
 The dock loads all 21 inherited pins from `config/native-taskbar-pins.json`, resolves
 classic shortcut and packaged-app artwork through the Windows shell, spaces 28 px
 logical icons in deterministic 44 px slots, and paints icons, hover lift, and live
 running dots directly onto the same buffered surface as the frame. It deliberately
 has no transparent child controls: WinForms child transparency composites against a
-fallback color and creates black icon tiles. Clicking an item focuses a matching
-window or asks the shell to launch the pinned app.
+fallback color and creates black icon tiles. Every item has a placeholder before
+artwork is ready. Two background STA workers resolve artwork through a queue of at
+most 64 requests and a 96-entry cache shared across displays. Each recipient receives
+an owned bitmap; completions return to the UI thread and discard images for removed
+items or disposed forms. Shell extension calls cannot be forcibly cancelled, so
+shutdown releases subscriptions and cache images without waiting for a blocked worker.
+
+Dock and MenuBar share application identity matching and window activation in
+`tools/Shared/AppWindowActivation.cs`. Resolution filters to the current session,
+matches executable or packaged-app identity, excludes hidden and cloaked helper
+windows, and prefers the frontmost matching root and its active modal dialog.
+Minimized windows restore asynchronously. Activation checks actual foreground
+ownership within two seconds. If a matching window cannot be raised, the click
+shows feedback without starting another instance. Pinned apps launch only when
+discovery finds no matching window; an accepted launch request is recorded
+separately from verified foreground activation.
+
+Activation diagnostics are written asynchronously to
+`%LOCALAPPDATA%\MacMakeover\logs\activation-<process-id>.jsonl`, with the application,
+outcome, window handle, and elapsed milliseconds. Each process rotates at 512 KB
+and retains one `.previous` file.
 
 Taskbar-eligible windows from unpinned applications are enumerated once per second,
 grouped by executable, and appended as transient dock items. Multiple windows from
@@ -108,17 +129,22 @@ separated by window title and deduplicated against their concrete process so Set
 and simultaneous hosted apps each receive one item. Slot spacing contracts only when
 needed to keep a busy dock inside the current display.
 `--snapshot-running <path>` exposes the live classification as JSON for regression QA.
+Membership, pin, and layout changes wait while a pointer gesture is active; only
+the latest pending refresh is retained. Capture loss, removal of the pressed item,
+and display teardown still cancel the gesture. Applying an unrelated app refresh
+therefore cannot discard a valid click or shift its target beneath the pointer.
 
 The built-in File Explorer item is a special case: `explorer.exe` also owns the
 desktop shell, and its process `MainWindowHandle` is not necessarily a folder
 window. The Dock filters Explorer activation and closure to visible current-session
-`CabinetWClass`/`ExploreWClass` windows, ignoring `Progman`/`WorkerW`; when none can
-be activated it launches `%WINDIR%\explorer.exe` directly. The blank target of a
+`CabinetWClass`/`ExploreWClass` windows, ignoring `Progman`/`WorkerW`; when no matching
+folder window exists it launches `%WINDIR%\explorer.exe` directly. A failed attempt
+to raise an existing folder does not launch another one. The blank target of a
 user-pinned `File Explorer.lnk` and the `Microsoft.Windows.Explorer` AppID are not
 reliable launch sources. See [Known Quirks](NATIVE-SHELL-KNOWN-QUIRKS.md).
 
 Windows' native taskbar windows remain alive for Explorer ownership but are visually
-hidden while the dock runs. Hidden taskbars no longer retain work-area reservations
+hidden while Dock mode is selected. Hidden taskbars no longer retain work-area reservations
 on current Windows builds, so a transparent `WorkAreaGapForm` AppBar owns the full
 visual dock height plus its 8 px breathing room. Explorer records that full reserved
 rectangle, while the AppBar's actual HWND is a nonpainting 1 px anchor at the bottom
@@ -131,10 +157,48 @@ Graceful shutdown removes the gap and restores every native taskbar.
 The dock has no custom task switcher, window mover, or Explorer injection. Windhawk's
 taskbar styler remains installed as rollback material, disabled with its service manual.
 
-Display notifications are debounced and handled on the WinForms UI thread. The
-old gap AppBars explicitly release `ABM_REMOVE` while their HWNDs are valid, then
-the dock forms are closed and disposed synchronously before the next monitor
-enumeration and replacement `ABM_NEW` calls. Shutdown uses the same bounded teardown path.
+The top bar's **Windows tray** control selects native-tray mode and becomes
+**Back to Dock**. Dock remains resident with a hidden dispatcher independent of
+visible forms. Entering native mode stops the hiding guard, disposes Dock surfaces
+and their menus, removes the gap AppBars while their HWNDs are valid, and reveals
+freshly enumerated, current-session Explorer taskbars. No old cached HWND authorizes
+showing a window. Returning prepares replacement surfaces, hides Explorer taskbars,
+and verifies the reservations within five seconds before starting the guard. A
+failed return removes partial surfaces and restores native-taskbar access.
+
+Mode requests use a current-user-only named pipe whose name includes the user SID
+and Windows session. `--mode native-taskbar`, `--mode dock`, and `--status` address
+the resident process; `--output <path>` writes the JSON response for command-line
+callers. Responses include `Mode`, `Transitioning`, `Error`, and `IsReachable`.
+Transport failure has no authoritative mode. An operation failure can still report
+a reachable resident process and its settled mode, allowing a retry. Repeated mode
+commands are harmless. The choice is not persisted: a new process starts in Dock mode.
+
+The controller tracks the requested mode separately from the visible fallback.
+A failed Dock transition keeps the Dock request active through later display and
+Explorer changes. A separate recovery timer makes up to six attempts, with waits
+of 2, 4, 8, 16, 32, and 60 seconds. The timer stops during each attempt, on successful
+recovery, on shutdown, or when native mode is explicitly selected. A manual Dock
+request starts a fresh retry schedule. Retries acquire the same ownership gate
+and read the latest request after acquiring it.
+
+A completed native call may leave a correct Dock reservation after the five-second
+deadline. The controller accepts that working layout; it only times out while the
+reservation is still missing. Native calls remain synchronous and cannot be
+interrupted by this timeout or by the retry timer.
+
+Mode diagnostics use a background queue of up to 256 records and rotate at 512 KB
+to `dock-mode-<process-id>.jsonl.previous`. Records identify the request source,
+requested and visible modes, phase start/end, elapsed time, and errors. Reservation
+timeouts include fresh native monitor/work-area rectangles and each AppBar's
+recovery state. The October 30 incident note records whether this update has been
+promoted to the installed shell.
+
+Display and `TaskbarCreated` notifications are debounced on the UI thread. Ownership
+changes are serialized and select the active mode after earlier user commands
+complete. Native mode remains native during display changes and Explorer restarts;
+Dock mode rebuilds its surfaces and reservations. Old reservations are removed
+before replacement `ABM_NEW` calls.
 
 The resident Supervisor waits until Explorer exists in its own interactive session
 before asking `schtasks.exe` to launch a component. It distinguishes launcher
@@ -169,10 +233,14 @@ and `archive/seelen-ui/scripts/Restore-SeelenProfile.ps1`.
 
 ## Release Gates
 
-1. Build, PowerShell parsing, dock invariants, Awake schedule verification, and real Core Audio test pass.
+1. Build, PowerShell parsing, dock invariants, activation and responsiveness tests,
+   mode-controller/pipe tests, Awake schedule verification, and real Core Audio test pass.
 2. Exactly one MenuBar, MenuHost, Dock, and managed Awake & Available process run;
    Seelen and YASB do not.
-3. Every monitor reserves both top and bottom work areas.
+3. Every monitor reserves the top bar. Dock mode has one Dock and gap AppBar per
+   monitor with its exact scaled bottom reservation and hidden native taskbars.
+   Native-tray mode has visible Explorer taskbars, their native work areas, and no
+   Dock or gap HWNDs. Unknown, unreachable, or transitioning mode fails the profile gate.
 4. Desktop, maximized, restored, and snapped visual checks pass at real DPI.
 5. Repeated Alt+Tab works with every custom panel open and closed.
 6. Apple, Network, Bluetooth, Control Center, bell, date, volume, and corners are
@@ -183,3 +251,6 @@ and `archive/seelen-ui/scripts/Restore-SeelenProfile.ps1`.
 9. MenuBar and MenuHost stay below 100 MB; Dock stays below 120 MB without growth.
 10. Rollback never leaves Seelen and the native profile running together.
 11. Mixed-DPI signoff is repeated whenever the external display is connected.
+12. Real clicks, minimized/multiple/modal windows, repeated mode switches, and
+    Explorer/display changes pass against the installed build. Staged tests alone
+    do not establish live release acceptance.

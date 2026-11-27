@@ -110,10 +110,26 @@ $previous = Get-ProcessSnapshot $allProcessNames
 $previousTime = [DateTime]::UtcNow
 $rows = [System.Collections.Generic.List[object]]::new()
 $samples = [Math]::Max(1, $DurationSeconds)
+$systemCountersAvailable = $true
+$systemCounterError = $null
 
 Write-Host "Sampling $Profile for $samples seconds..."
 foreach ($sampleIndex in 1..$samples) {
-  $counter = Get-Counter -Counter $counterNames -SampleInterval 1 -MaxSamples 1
+  $sampleTimer = [Diagnostics.Stopwatch]::StartNew()
+  $counter = $null
+  if ($systemCountersAvailable) {
+    try {
+      $counter = Get-Counter -Counter $counterNames -SampleInterval 1 -MaxSamples 1 -ErrorAction Stop
+    } catch {
+      # English performance-counter paths may be absent on localized Windows or
+      # machines with unavailable counter registrations. Process data still works.
+      $systemCountersAvailable = $false
+      $systemCounterError = $_.Exception.Message
+      Write-Warning "System performance counters unavailable; continuing with per-process measurements. $systemCounterError"
+    }
+  }
+  $remainingSampleMs = 1000 - [int]$sampleTimer.ElapsedMilliseconds
+  if ($remainingSampleMs -gt 0) { Start-Sleep -Milliseconds $remainingSampleMs }
   $now = [DateTime]::UtcNow
   $current = Get-ProcessSnapshot $allProcessNames
   $elapsed = ($now - $previousTime).TotalSeconds
@@ -135,12 +151,19 @@ foreach ($sampleIndex in 1..$samples) {
   } else { 0.0 }
 
   $counterMap = @{}
-  foreach ($counterSample in $counter.CounterSamples) {
-    $counterMap[$counterSample.Path.ToLowerInvariant()] = [double]$counterSample.CookedValue
+  if ($null -ne $counter) {
+    foreach ($counterSample in $counter.CounterSamples) {
+      $counterMap[$counterSample.Path.ToLowerInvariant()] = [double]$counterSample.CookedValue
+    }
   }
-  $systemCpu = ($counterMap.GetEnumerator() | Where-Object Key -like '*processor(_total)*processor time').Value
-  $availableMb = ($counterMap.GetEnumerator() | Where-Object Key -like '*memory*available mbytes').Value
-  $committedBytes = ($counterMap.GetEnumerator() | Where-Object Key -like '*memory*committed bytes').Value
+  $systemCpu = $null
+  $availableMb = $null
+  $committedBytes = $null
+  foreach ($entry in $counterMap.GetEnumerator()) {
+    if ($entry.Key -like '*processor(_total)*processor time') { $systemCpu = $entry.Value }
+    elseif ($entry.Key -like '*memory*available mbytes') { $availableMb = $entry.Value }
+    elseif ($entry.Key -like '*memory*committed bytes') { $committedBytes = $entry.Value }
+  }
 
   $presentCustomNames = @($current.Values | Where-Object { $expectedCustomNames -contains $_.Name } |
     Select-Object -ExpandProperty Name -Unique)
@@ -153,9 +176,10 @@ foreach ($sampleIndex in 1..$samples) {
     Profile = $Profile
     Sample = $sampleIndex
     TimestampUtc = $now.ToString('o')
-    SystemCpuPercent = [Math]::Round($systemCpu, 3)
-    AvailableMemoryMb = [Math]::Round($availableMb, 3)
-    CommittedMemoryMb = [Math]::Round($committedBytes / 1MB, 3)
+    SystemCountersAvailable = $systemCountersAvailable
+    SystemCpuPercent = if ($null -ne $systemCpu) { [Math]::Round($systemCpu, 3) } else { $null }
+    AvailableMemoryMb = if ($null -ne $availableMb) { [Math]::Round($availableMb, 3) } else { $null }
+    CommittedMemoryMb = if ($null -ne $committedBytes) { [Math]::Round($committedBytes / 1MB, 3) } else { $null }
     CustomCpuPercent = [Math]::Round($customCpuPercent, 4)
     ShellCpuPercent = [Math]::Round($shellCpuPercent, 4)
     CustomCpuSeconds = [Math]::Round($customCpuSeconds, 6)
@@ -203,7 +227,11 @@ $metricNames = @(
 )
 $metrics = [ordered]@{}
 foreach ($metricName in $metricNames) {
-  $values = [double[]]@($steadyRows | ForEach-Object { [double]$_.$metricName })
+  $values = [double[]]@($steadyRows | Where-Object { $null -ne $_.$metricName } | ForEach-Object { [double]$_.$metricName })
+  if ($values.Count -eq 0) {
+    $metrics[$metricName] = [ordered]@{ median = $null; p95 = $null; min = $null; max = $null }
+    continue
+  }
   $metrics[$metricName] = [ordered]@{
     median = [Math]::Round((Get-Percentile $values 50), 3)
     p95 = [Math]::Round((Get-Percentile $values 95), 3)
@@ -218,6 +246,8 @@ $summary = [ordered]@{
   durationSeconds = $DurationSeconds
   warmupSamplesExcluded = $rows.Count - $steadyRows.Count
   logicalProcessors = $logicalProcessors
+  systemCountersAvailable = $systemCountersAvailable
+  systemCounterError = $systemCounterError
   customProcessNames = $expectedCustomNames
   shellOnlyProcessNames = $shellOnlyProcessNames
   missingProcessNames = @($rows | ForEach-Object { $_.MissingCustomProcesses -split ',' } |

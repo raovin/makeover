@@ -1,5 +1,114 @@
 Set-StrictMode -Version Latest
 
+function Get-NativeShellOptionalProperty {
+  param(
+    [AllowNull()][object]$InputObject,
+    [Parameter(Mandatory)][string]$Name
+  )
+
+  if ($null -eq $InputObject) { return $null }
+  $property = $InputObject.PSObject.Properties[$Name]
+  if ($null -eq $property) { return $null }
+  # Preserve registry byte arrays instead of enumerating them into object[].
+  return ,$property.Value
+}
+
+function Test-NativeShellManagedAssemblyHashes {
+  param(
+    [Parameter(Mandatory)][string]$DeploymentRoot,
+    [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.IDictionary]$Manifest
+  )
+
+  $assemblyFailures = [Collections.Generic.List[string]]::new()
+  $assemblyWarnings = [Collections.Generic.List[string]]::new()
+  if (-not $Manifest.Contains('assemblies')) {
+    $assemblyWarnings.Add('Legacy deployment manifest has no managed-assembly hashes; MenuBar, MenuHost and Dock DLL integrity cannot be verified until a rebuilt release is deployed.')
+  } elseif ($Manifest['assemblies'] -isnot [Collections.IDictionary]) {
+    $assemblyFailures.Add('deployment-manifest.json has an invalid managed-assembly hashes object.')
+  } else {
+    $assemblyHashes = $Manifest['assemblies']
+    foreach ($assembly in @('MacMakeover.MenuBar.dll', 'MacMakeover.MenuHost.dll', 'MacMakeover.Dock.dll')) {
+      if (-not $assemblyHashes.Contains($assembly) -or
+          [string]$assemblyHashes[$assembly] -notmatch '^[0-9a-fA-F]{64}$') {
+        $assemblyFailures.Add("deployment-manifest.json is missing a valid SHA256 hash for $assembly.")
+        continue
+      }
+      $assemblyPath = Join-Path $DeploymentRoot $assembly
+      if (-not (Test-Path -LiteralPath $assemblyPath -PathType Leaf)) {
+        $assemblyFailures.Add("Missing managed assembly: $assembly")
+        continue
+      }
+      try {
+        $actualHash = (Get-FileHash -LiteralPath $assemblyPath -Algorithm SHA256 -ErrorAction Stop).Hash
+        if ($actualHash -ne [string]$assemblyHashes[$assembly]) {
+          $assemblyFailures.Add("Managed assembly hash mismatch for ${assembly}: expected $($assemblyHashes[$assembly]), found $actualHash.")
+        }
+      } catch {
+        $assemblyFailures.Add("Could not verify managed assembly ${assembly}: $($_.Exception.Message)")
+      }
+    }
+  }
+  [pscustomobject]@{ Failures = $assemblyFailures.ToArray(); Warnings = $assemblyWarnings.ToArray() }
+}
+
+function Test-NativeShellExecutableHashes {
+  param(
+    [Parameter(Mandatory)][string]$DeploymentRoot,
+    [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.IDictionary]$Manifest
+  )
+
+  $failures = [Collections.Generic.List[string]]::new()
+  if (-not $Manifest.Contains('executables') -or $Manifest['executables'] -isnot [Collections.IDictionary]) {
+    $failures.Add('deployment-manifest.json is missing or has an invalid executables hash object.')
+    return [pscustomobject]@{ Failures = $failures.ToArray() }
+  }
+
+  $executableHashes = $Manifest['executables']
+  foreach ($executable in @(
+      'MacMakeover.MenuBar.exe',
+      'MacMakeover.MenuHost.exe',
+      'MacMakeover.Dock.exe',
+      'AwakeAndAvailable.exe',
+      'MacMakeover.Supervisor.exe'
+    )) {
+    if (-not $executableHashes.Contains($executable) -or
+        [string]$executableHashes[$executable] -notmatch '^[0-9a-fA-F]{64}$') {
+      $failures.Add("deployment-manifest.json is missing a valid SHA256 hash for $executable.")
+      continue
+    }
+    $executablePath = Join-Path $DeploymentRoot $executable
+    if (-not (Test-Path -LiteralPath $executablePath -PathType Leaf)) {
+      $failures.Add("Missing deployed executable: $executable")
+      continue
+    }
+    try {
+      $actualHash = (Get-FileHash -LiteralPath $executablePath -Algorithm SHA256 -ErrorAction Stop).Hash
+      if ($actualHash -ne [string]$executableHashes[$executable]) {
+        $failures.Add("Executable hash mismatch for ${executable}: expected $($executableHashes[$executable]), found $actualHash.")
+      }
+    } catch {
+      $failures.Add("Could not verify executable ${executable}: $($_.Exception.Message)")
+    }
+  }
+  [pscustomobject]@{ Failures = $failures.ToArray() }
+}
+
+function Invoke-NativeShellPreflight {
+  param(
+    [Parameter(Mandatory)]
+    [string]$DeploymentRoot,
+    [string]$PreflightScript = (Join-Path $PSScriptRoot 'Test-NativeShellPreflight.ps1')
+  )
+
+  # A script's exit statement updates the global automatic variable. A local
+  # LASTEXITCODE would shadow it and incorrectly accept a failed script.
+  $global:LASTEXITCODE = 0
+  & $PreflightScript -DeploymentRoot $DeploymentRoot
+  if ($global:LASTEXITCODE -ne 0) {
+    throw "Native-shell staged preflight failed with exit code $global:LASTEXITCODE; the running shell has not been stopped."
+  }
+}
+
 function Get-NativeShellCurrentSessionProcess {
   param(
     [Parameter(Mandatory)]
@@ -37,7 +146,8 @@ function Get-NativeShellTaskDefinitions {
 function Register-NativeShellTasks {
   param(
     [Parameter(Mandatory)]
-    [string]$DeploymentRoot
+    [string]$DeploymentRoot,
+    [switch]$StartDisabled
   )
 
   $definitions = @(Get-NativeShellTaskDefinitions -DeploymentRoot $DeploymentRoot)
@@ -75,6 +185,7 @@ function Register-NativeShellTasks {
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
         -ExecutionTimeLimit ([TimeSpan]::Zero)
+      if ($StartDisabled) { $settings.Enabled = $false }
       $action = New-ScheduledTaskAction -Execute $definition.Executable
       Register-ScheduledTask -TaskName $definition.TaskName -Action $action -Trigger $triggers `
         -Principal $principal -Settings $settings -Force | Out-Null
@@ -93,6 +204,83 @@ function Register-NativeShellTasks {
   }
 }
 
+function Get-NativeShellTaskEnabledState {
+  param([Parameter(Mandatory)][string]$DeploymentRoot)
+  $states = [ordered]@{}
+  foreach ($definition in Get-NativeShellTaskDefinitions -DeploymentRoot $DeploymentRoot) {
+    $task = Get-ScheduledTask -TaskName $definition.TaskName -ErrorAction SilentlyContinue
+    $states[$definition.TaskName] = if ($task) { [bool]$task.Settings.Enabled } else { $null }
+  }
+  return $states
+}
+
+function Suspend-NativeShellTasks {
+  param([Parameter(Mandatory)][string]$DeploymentRoot)
+  # Disable before stopping: Supervisor repeats every minute, and each component
+  # also has Scheduler restart-on-failure. Stop alone does not suppress either.
+  $definitions = @(Get-NativeShellTaskDefinitions -DeploymentRoot $DeploymentRoot)
+  [array]::Reverse($definitions)
+  foreach ($definition in $definitions) {
+    $task = Get-ScheduledTask -TaskName $definition.TaskName -ErrorAction SilentlyContinue
+    if (-not $task) { continue }
+    Disable-ScheduledTask -TaskName $definition.TaskName -ErrorAction Stop | Out-Null
+    $task = Get-ScheduledTask -TaskName $definition.TaskName -ErrorAction Stop
+    if ($task.Settings.Enabled) { throw "Could not suspend $($definition.TaskName)." }
+  }
+}
+
+function Restore-NativeShellTaskEnabledState {
+  param(
+    [Parameter(Mandatory)][string]$DeploymentRoot,
+    [Parameter(Mandatory)][System.Collections.IDictionary]$States,
+    [switch]$EnableAll
+  )
+  foreach ($definition in Get-NativeShellTaskDefinitions -DeploymentRoot $DeploymentRoot) {
+    $task = Get-ScheduledTask -TaskName $definition.TaskName -ErrorAction SilentlyContinue
+    if (-not $task) {
+      if ($EnableAll -or ($States.Contains($definition.TaskName) -and $States[$definition.TaskName])) {
+        throw "Cannot resume missing task $($definition.TaskName)."
+      }
+      continue
+    }
+    $enable = $EnableAll -or ($States.Contains($definition.TaskName) -and $States[$definition.TaskName] -eq $true)
+    if ($enable) { Enable-ScheduledTask -TaskName $definition.TaskName -ErrorAction Stop | Out-Null }
+    else { Disable-ScheduledTask -TaskName $definition.TaskName -ErrorAction Stop | Out-Null }
+    $actual = Get-ScheduledTask -TaskName $definition.TaskName -ErrorAction Stop
+    if ([bool]$actual.Settings.Enabled -ne [bool]$enable) { throw "Task enabled state did not settle: $($definition.TaskName)." }
+  }
+}
+
+function Get-NativeShellDeploymentFiles {
+  param([Parameter(Mandatory)][string]$DeploymentRoot)
+  $hashes = [ordered]@{}
+  if (Test-Path -LiteralPath $DeploymentRoot -PathType Container) {
+    foreach ($file in Get-ChildItem -LiteralPath $DeploymentRoot -File -Recurse) {
+      $relative = [IO.Path]::GetRelativePath($DeploymentRoot, $file.FullName)
+      $hashes[$relative] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+    }
+  }
+  return $hashes
+}
+
+function Assert-NativeShellDeploymentFiles {
+  param(
+    [Parameter(Mandatory)][string]$DeploymentRoot,
+    [Parameter(Mandatory)][System.Collections.IDictionary]$ExpectedFiles
+  )
+  if ($ExpectedFiles.Count -eq 0) { throw 'No verified deployment file set is available; native-shell tasks will remain disabled.' }
+  $root = [IO.Path]::GetFullPath($DeploymentRoot).TrimEnd('\') + '\'
+  foreach ($relative in $ExpectedFiles.Keys) {
+    $path = [IO.Path]::GetFullPath((Join-Path $root ([string]$relative)))
+    if (-not $path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase) -or
+        [string]$ExpectedFiles[$relative] -notmatch '^[a-fA-F0-9]{64}$' -or
+        -not (Test-Path -LiteralPath $path -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash -ne $ExpectedFiles[$relative]) {
+      throw "Deployment file set is incomplete or changed at $relative; native-shell tasks will remain disabled."
+    }
+  }
+}
+
 function Stop-NativeShellTasks {
   param(
     [Parameter(Mandatory)]
@@ -100,6 +288,7 @@ function Stop-NativeShellTasks {
   )
 
   $definitions = @(Get-NativeShellTaskDefinitions -DeploymentRoot $DeploymentRoot)
+  Suspend-NativeShellTasks -DeploymentRoot $DeploymentRoot
   foreach ($definition in $definitions) {
     Stop-ScheduledTask -TaskName $definition.TaskName -ErrorAction SilentlyContinue
   }
@@ -125,10 +314,17 @@ function Stop-NativeShellTasks {
 function Start-NativeShellTasks {
   param(
     [Parameter(Mandatory)]
-    [string]$DeploymentRoot
+    [string]$DeploymentRoot,
+    [switch]$OnlyEnabled
   )
 
   $definitions = @(Get-NativeShellTaskDefinitions -DeploymentRoot $DeploymentRoot)
+  if ($OnlyEnabled) {
+    $definitions = @($definitions | Where-Object {
+        $task = Get-ScheduledTask -TaskName $_.TaskName -ErrorAction SilentlyContinue
+        $task -and $task.Settings.Enabled
+      })
+  }
   foreach ($definition in $definitions) {
     $task = Get-ScheduledTask -TaskName $definition.TaskName -ErrorAction SilentlyContinue
     if (-not $task) {

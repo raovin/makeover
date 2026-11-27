@@ -1,12 +1,14 @@
 [CmdletBinding()]
 param(
   [string]$DeploymentRoot = (Join-Path $env:LOCALAPPDATA 'MacMakeover\bin'),
+  # Retained for caller compatibility; preflight no longer performs network downloads.
   [switch]$SkipDownloadCheck,
   [switch]$SkipLiveAudioCheck
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'NativeShellTasks.ps1')
 
 $failures = [System.Collections.Generic.List[string]]::new()
 $warnings = [System.Collections.Generic.List[string]]::new()
@@ -20,6 +22,9 @@ foreach ($required in @(
     (Join-Path $DeploymentRoot 'deployment-manifest.json'),
     (Join-Path $DeploymentRoot 'native-taskbar-pins.json'),
     (Join-Path $DeploymentRoot 'Assets\apple-mark.png'),
+    (Join-Path $DeploymentRoot 'Assets\Claude-Mark-32.png'),
+    (Join-Path $DeploymentRoot 'Assets\Grok-Mark-144.png'),
+    (Join-Path $DeploymentRoot 'Assets\OpenAI-Blossom.svg'),
     (Join-Path $DeploymentRoot 'Assets\Fonts\Manrope-Regular.ttf'),
     (Join-Path $DeploymentRoot 'Assets\Fonts\Manrope-SemiBold.ttf'),
     (Join-Path $DeploymentRoot 'Assets\Fonts\JetBrainsMono-Medium.ttf'),
@@ -29,6 +34,20 @@ foreach ($required in @(
   )) {
   if (-not (Test-Path -LiteralPath $required)) {
     $failures.Add("Missing preflight dependency: $required")
+  }
+}
+
+$manifestPath = Join-Path $DeploymentRoot 'deployment-manifest.json'
+if (Test-Path -LiteralPath $manifestPath) {
+  try {
+    $manifestData = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json -AsHashtable
+    $executableCheck = Test-NativeShellExecutableHashes -DeploymentRoot $DeploymentRoot -Manifest $manifestData
+    foreach ($failure in $executableCheck.Failures) { $failures.Add($failure) }
+    $assemblyCheck = Test-NativeShellManagedAssemblyHashes -DeploymentRoot $DeploymentRoot -Manifest $manifestData
+    foreach ($failure in $assemblyCheck.Failures) { $failures.Add($failure) }
+    foreach ($warning in $assemblyCheck.Warnings) { $warnings.Add($warning) }
+  } catch {
+    $failures.Add("Could not verify managed-assembly manifest: $($_.Exception.Message)")
   }
 }
 
@@ -73,22 +92,17 @@ foreach ($userScript in @('Prepare-NativeShellUserProfile.ps1', 'Complete-Native
   }
 }
 
-$aiProviderUsageSource = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\MacMakeover.MenuBar\AiProviderUsage.cs') -Raw
-$geminiReaderSource = [regex]::Match(
-  $aiProviderUsageSource,
-  'internal sealed class GeminiUsageReader[\s\S]*?(?=internal sealed class AiProviderUsageCoordinator)'
-).Value
-if ([string]::IsNullOrWhiteSpace($geminiReaderSource) -or
-    $geminiReaderSource -match '\bProcess\b|ProviderExecutableLocator|BuildStartInfo' -or
-    $geminiReaderSource -notmatch 'UnavailableReason') {
-  $failures.Add('Automatic Gemini usage refresh must remain passive and must never launch AGY or a browser sign-in flow.')
-}
 $menuBarSource = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\MacMakeover.MenuBar\MenuBarForm.cs') -Raw
 $menuBarProgramSource = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\MacMakeover.MenuBar\Program.cs') -Raw
 $systemStateSource = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\MacMakeover.MenuBar\SystemState.cs') -Raw
 $switchSource = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Switch-To-NativeShell.ps1') -Raw
 $menuHostSource = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\MacMakeover.MenuHost\Program.cs') -Raw
 $dockSource = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\MacMakeover.Dock\Program.cs') -Raw
+$dockContextSource = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\MacMakeover.Dock\DockContext.cs') -Raw
+$dockModeSource = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\MacMakeover.Dock\DockModeController.cs') -Raw
+$dockModeProtocolSource = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\Shared\DockModeProtocol.cs') -Raw
+$activationSource = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\Shared\AppWindowActivation.cs') -Raw
+$dockIconSource = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\MacMakeover.Dock\DockIconLoader.cs') -Raw
 $buildSource = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Build-NativeShell.ps1') -Raw
 $promoteSource = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Promote-NativeShell.ps1') -Raw
 $prepareSource = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Prepare-NativeShellUserProfile.ps1') -Raw
@@ -107,6 +121,24 @@ $seelenRestoreSource = Get-Content -LiteralPath (Join-Path $repoRoot 'archive\se
 $performanceSource = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Measure-ShellPerformance.ps1') -Raw
 $regressionSource = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Test-NativeShellRegression.ps1') -Raw
 $supervisorSource = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\MacMakeover.Supervisor\Program.cs') -Raw
+$aiProviderUsageSource = Get-Content -LiteralPath (Join-Path $repoRoot 'tools\MacMakeover.MenuBar\AiProviderUsage.cs') -Raw
+$geminiReaderSource = [regex]::Match(
+  $aiProviderUsageSource,
+  'internal sealed class GeminiUsageReader[\s\S]*?(?=internal sealed class AiProviderUsageCoordinator)'
+).Value
+if ([string]::IsNullOrWhiteSpace($geminiReaderSource) -or
+    $geminiReaderSource -match '\bProcess\b|ProviderExecutableLocator|BuildStartInfo' -or
+    $geminiReaderSource -notmatch 'UnavailableReason') {
+  $failures.Add('Automatic Gemini usage refresh must remain passive and must never launch AGY or a browser sign-in flow.')
+}
+$stagedPreflight = $prepareSource.IndexOf('Invoke-NativeShellPreflight -DeploymentRoot $artifactRoot', [StringComparison]::Ordinal)
+$firstShellStop = $prepareSource.IndexOf('Stop-NativeShellTasks -DeploymentRoot $deploymentRoot', [StringComparison]::Ordinal)
+if ($stagedPreflight -lt 0 -or $firstShellStop -le $stagedPreflight -or
+    $taskSource -notmatch '\$global:LASTEXITCODE -ne 0' -or
+    $promoteSource -notmatch 'if \(\$shellTouched\)' -or
+    $prepareSource -notmatch '\$ShellTouched\.Value = \$true') {
+  $failures.Add('Promotion must reject a failing staged preflight before stopping the shell, and avoid recovery restarts when preparation never touched it.')
+}
 $prepareSource = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Prepare-NativeShellUserProfile.ps1') -Raw
 if ($buildSource -notmatch 'MacMakeover\\native-shell-build') {
   $failures.Add('The standalone build must default to staging and must not overwrite the running shell.')
@@ -163,7 +195,9 @@ if ($dockSource -notmatch 'IsExplorerFolderClass' -or
     $dockSource -notmatch 'IsExplorerFolderWindow' -or
     $dockSource -notmatch 'FileExplorerExecutablePath' -or
     $dockSource -notmatch 'CreateLaunchStartInfo' -or
-    $dockSource -notmatch 'TryActivateWindows' -or
+    $dockSource -notmatch 'AppWindowActivation\.ActivateAsync' -or
+    $activationSource -notmatch 'ExplorerFoldersOnly.*CabinetWClass.*ExploreWClass' -or
+    $activationSource -notmatch 'identity\.SessionId != CurrentSession' -or
     $dockSource -notmatch 'TestFileExplorerActivationPolicy' -or
     $dockSource -notmatch 'SpecialFolder\.Windows\), "explorer\.exe"' -or
     $dockSource -match 'shell:AppsFolder\\Microsoft\.Windows\.Explorer') {
@@ -209,7 +243,7 @@ if ($menuBarSource -match 'EnsureNativeDockZOrder|MonitorNativeDockAsync' -or
   $failures.Add('A taskbar z-order monitor is present; Explorer must own dock z-order.')
 }
 if ($menuBarSource -notmatch '_screen\.Primary \? 1F : 1\.5F' -or
-    $menuBarSource -notmatch 'opticalScale = 1F \+ \(\(VisualScale / DpiScale\) - 1F\) \* 0\.3F' -or
+    $menuBarSource -notmatch 'opticalScale = ComputeTypographyOpticalScale\(VisualScale, DpiScale\)' -or
     $menuBarProgramSource -notmatch '--preview-all') {
   $failures.Add('MenuBar no longer keeps external-monitor geometry and typography at physical parity with the laptop.')
 }
@@ -497,8 +531,9 @@ if ($dockSource -notmatch 'WsExNoActivate' -or $dockSource -notmatch 'WsExToolWi
 if ($dockSource -notmatch '"OpenWith"') {
   $failures.Add('Dock must exclude the Windows Open With dialog from transient application items.')
 }
-if ($dockSource -notmatch 'MaintainShellSurfaces' -or
-    $dockSource -notmatch 'form\.EnsureVisible\(\)' -or
+if ($dockContextSource -notmatch 'MaintainShellSurfaces' -or
+    $dockContextSource -notmatch 'form\.EnsureVisible\(\)' -or
+    $dockContextSource -notmatch 'Mode: DockMode\.Dock, Transitioning: false' -or
     $dockSource -notmatch 'NativeMethods\.HwndTopMost') {
   $failures.Add('Dock guard no longer repairs a hidden or fullscreen-occluded dock surface.')
 }
@@ -540,18 +575,35 @@ if ($dockSource -notmatch 'LogicalGap = 8' -or
     $dockSource -notmatch 'NativeMethods\.AbnPosChanged' -or
     $dockSource -notmatch 'RegisterWindowMessage\("TaskbarCreated"\)' -or
     $dockSource -notmatch 'LogicalGap \* visualScale' -or
-    $dockSource -notmatch 'gapForm\.EnsureReserved\(\)') {
+    $dockContextSource -notmatch 'gap\.EnsureReserved\(\)') {
   $failures.Add('Dock no longer owns the approved reversible 8 px work-area gap reservation.')
 }
-if ($dockSource -notmatch 'dispatcher!?\.InvokeRequired' -or
-    $dockSource -notmatch 'Interlocked\.Exchange\(ref _displayRebuildPending' -or
-    $dockSource -notmatch 'DockDisplayRebuildPolicy' -or
-    $dockSource -notmatch 'RebuildAfterDisplayChange' -or
-    $dockSource -notmatch 'DisposeFormsForRebuild' -or
-    $dockSource -notmatch 'ReleaseAppBarForDisplayRebuild' -or
-    $dockSource -notmatch 'gapForm\.Dispose\(\)' -or
-    $dockSource -notmatch 'form\.Dispose\(\)') {
+if ($dockContextSource -notmatch '_dispatcher\.BeginInvoke' -or
+    $dockContextSource -notmatch 'ShellDispatcher : Form' -or
+    $dockContextSource -notmatch 'DockDisplayRebuildPolicy\.DebounceMilliseconds' -or
+    $dockContextSource -notmatch 'RebuildAfterDisplayChangeAsync' -or
+    $dockContextSource -notmatch 'ReleaseAppBarForDisplayRebuild' -or
+    $dockContextSource -notmatch 'Cleanup\(gap\.Dispose\)' -or
+    $dockContextSource -notmatch 'Cleanup\(form\.Dispose\)' -or
+    $dockModeSource -notmatch 'surfaces\.RemoveDock\(\)' -or
+    $dockModeSource -notmatch 'surfaces\.ShowNativeTaskbars\(\)') {
   $failures.Add('Dock display changes are no longer marshalled, debounced, and synchronously torn down before replacement AppBars are created.')
+}
+if ($dockModeProtocolSource -notmatch 'PipeOptions\.CurrentUserOnly' -or
+    $dockModeProtocolSource -notmatch 'process\.SessionId' -or
+    $dockModeSource -notmatch 'TimeSpan\.FromSeconds\(5\)' -or
+    $dockModeSource -notmatch 'surfaces\.ReservationsReady' -or
+    $dockContextSource -notmatch 'NativeTaskbarIdentity\.IsCurrentExplorerTaskbar' -or
+    $profileSource -notmatch 'NativeTaskbar' -or
+    $profileSource -notmatch '--status') {
+  $failures.Add('Dock mode control must validate current-user/session ownership and verify reservations before committing; the live profile must recognise native-tray mode.')
+}
+if ($dockIconSource -notmatch 'Enumerable\.Range\(0, 2\)' -or
+    $dockIconSource -notmatch 'ApartmentState\.STA' -or
+    $dockIconSource -notmatch '_queue\.Count >= _queueLimit' -or
+    $dockSource -notmatch 'RequestArtwork' -or
+    $dockSource -notmatch 'owner\.BeginInvoke') {
+  $failures.Add('Dock artwork must use bounded background STA loading and marshal completed images onto the owning UI.')
 }
 if ($dockSource -match 'class DockBackdropForm' -or
     $workAreaSource -notmatch 'Opacity = 0' -or
@@ -566,6 +618,8 @@ if ($dockSource -match 'RegisterHotKey|SetWindowsHookEx') {
   $failures.Add('Dock must not own global keyboard hooks.')
 }
 if ($supervisorSource -notmatch 'SupervisorRetryPolicy' -or
+    $supervisorSource -notmatch 'StableRunningPeriodMs' -or
+    $supervisorSource -notmatch 'RunCrashLoopSelfTest' -or
     $supervisorSource -notmatch 'NextBackoffMs' -or
     $supervisorSource -notmatch 'MaxBackoffMs' -or
     $supervisorSource -notmatch 'IsExplorerRunningInCurrentSession' -or
@@ -587,6 +641,17 @@ if ($menuHostSource -notmatch 'PipeServerCapacity = 8' -or
     $menuHostSource -notmatch 'disableWakeEvent: false' -or
     $menuHostSource -match 'powrprof\.dll,SetSuspendState') {
   $failures.Add('MenuHost pipe serialization, Alt+Tab classification, or confirmation-gated native Sleep contract is incomplete.')
+}
+
+$altKeyCheckSource = [regex]::Match($menuHostSource, 'internal static bool IsAltKeyDown[\s\S]*?public static bool IsAltPressed\(\)[\s\S]*?\}').Value
+if ([string]::IsNullOrWhiteSpace($altKeyCheckSource) -or $altKeyCheckSource -match '0x0001' -or $altKeyCheckSource -notmatch '0x8000') {
+  $failures.Add('MenuHost IsAltPressed must not use sticky GetAsyncKeyState bit 0x0001.')
+}
+if ($menuBarSource -match 'WmAppCommand' -or $menuBarSource -notmatch 'VolumeSteps') {
+  $failures.Add('MenuBar volume scroll must use queued Core Audio rather than foreground SendMessage.')
+}
+if ($dockSource -notmatch 'previousRegion\?\.Dispose\(\)' -or $profileSource -notmatch 'SetProcessDpiAwarenessContext') {
+  $failures.Add('Dock Region disposal or DPI-aware profile measurement invariant is missing.')
 }
 
 $hostPath = Join-Path $DeploymentRoot 'MacMakeover.MenuHost.exe'
@@ -616,10 +681,19 @@ if (Test-Path -LiteralPath $menuBarPath) {
 
 $dockPath = Join-Path $DeploymentRoot 'MacMakeover.Dock.exe'
 if (Test-Path -LiteralPath $dockPath) {
-  $dockSelfTest = Start-Process -FilePath $dockPath -ArgumentList '--regression-test' `
-    -Wait -PassThru -WindowStyle Hidden
-  if ($dockSelfTest.ExitCode -ne 0) {
-    $failures.Add("Dock headless regression test failed with exit code $($dockSelfTest.ExitCode).")
+  foreach ($testArgument in '--regression-test', '--activation-test', '--mode-test', '--responsiveness-test', '--lifecycle-test') {
+    $dockSelfTest = $null
+    try {
+      $dockSelfTest = Start-Process -FilePath $dockPath -ArgumentList $testArgument -PassThru -WindowStyle Hidden
+      if (-not $dockSelfTest.WaitForExit(30000)) {
+        $dockSelfTest.Kill($true)
+        $failures.Add("Dock $testArgument timed out after 30 seconds.")
+      } elseif ($dockSelfTest.ExitCode -ne 0) {
+        $failures.Add("Dock $testArgument failed with exit code $($dockSelfTest.ExitCode).")
+      }
+    } finally {
+      if ($dockSelfTest) { $dockSelfTest.Dispose() }
+    }
   }
 }
 
@@ -629,6 +703,17 @@ if ($nativePins.Count -lt 10) {
   $warnings.Add("Only $($nativePins.Count) native taskbar shortcuts were found.")
 }
 
+if (-not ('NativeShellPreflightDpi' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class NativeShellPreflightDpi {
+  [DllImport("user32.dll")]
+  public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
+}
+'@
+}
+[void][NativeShellPreflightDpi]::SetProcessDpiAwarenessContext([IntPtr](-4))
 Add-Type -AssemblyName System.Windows.Forms
 $screens = [Windows.Forms.Screen]::AllScreens
 foreach ($screen in $screens) {

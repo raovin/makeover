@@ -2,6 +2,7 @@
 param(
   [switch]$SkipBuild,
   [switch]$IncludeInteractiveAltTab,
+  [switch]$IncludeActivationWindows,
   [switch]$IncludeLiveRecovery,
   [switch]$SkipPerformanceSmoke,
   [string]$DeploymentRoot = (Join-Path $env:LOCALAPPDATA 'MacMakeover\bin'),
@@ -226,6 +227,30 @@ $supervisorPath = Join-Path $testDeploymentRoot 'MacMakeover.Supervisor.exe'
 $awakePath = Join-Path $testDeploymentRoot 'AwakeAndAvailable.exe'
 $checks = @(
   @{
+    Name = 'Dock shared window activation decisions and launch protection'
+    Path = $dockPath
+    Args = @('--activation-test')
+    Timeout = 20
+  },
+  @{
+    Name = 'Dock native taskbar ownership, recovery, and mode pipe'
+    Path = $dockPath
+    Args = @('--mode-test')
+    Timeout = 20
+  },
+  @{
+    Name = 'Dock gesture preservation and background artwork'
+    Path = $dockPath
+    Args = @('--responsiveness-test')
+    Timeout = 30
+  },
+  @{
+    Name = 'Dock pin, context menu, and taskbar identity lifetime'
+    Path = $dockPath
+    Args = @('--lifecycle-test')
+    Timeout = 15
+  },
+  @{
     Name = 'Dock Open, Close, context menu, and dynamic application'
     Path = $dockPath
     Args = @('--regression-test')
@@ -259,12 +284,30 @@ Invoke-AwakeScheduleCheck `
   -Name 'Awake schedule self-test is nondisruptive and complete' `
   -FilePath $awakePath | Out-Null
 
+$operationsTimer = [Diagnostics.Stopwatch]::StartNew()
+try {
+  & (Join-Path $PSScriptRoot 'Test-NativeShellOperations.ps1')
+  Add-Result 'Staged promotion preflight rejects failed releases' $true 'Nondisruptive exit-code and exception fixtures passed.' $operationsTimer.Elapsed.TotalMilliseconds
+} catch {
+  Add-Result 'Staged promotion preflight rejects failed releases' $false $_.Exception.Message $operationsTimer.Elapsed.TotalMilliseconds
+}
+
 if ($IncludeInteractiveAltTab) {
   Invoke-CheckedProcess `
     -Name 'Alt+Tab closes a visible Apple panel' `
     -FilePath $menuHostPath `
     -ArgumentList @('--alt-tab-regression-test') `
     -TimeoutSeconds 15 | Out-Null
+}
+
+if ($IncludeActivationWindows) {
+  Invoke-CheckedProcess `
+    -Name 'Controlled windows restore, modal activation, stale handles, and foreground ownership' `
+    -FilePath $dockPath `
+    -ArgumentList @('--activation-window-test') `
+    -TimeoutSeconds 30 | Out-Null
+} else {
+  Write-Host 'SKIP: controlled foreground-window checks require -IncludeActivationWindows.'
 }
 
 if (-not $SkipPerformanceSmoke) {

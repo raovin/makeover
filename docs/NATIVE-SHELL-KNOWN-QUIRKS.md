@@ -130,8 +130,7 @@ from a GDI capture alone.
 The latest promoted-build acceptance established:
 
 - 13/13 regression checks passed, including real Alt+Tab and live recovery;
-- top reservations of 20 px on the 1280x800 laptop and 30 px on the 1920x1080
-  external display;
+- top reservations of 43 px physically at 1.5x / 144 DPI (`LogicalHeight = 28` bar plus 1 px reserve, updated from the earlier 20 px / 30 px baseline);
 - bottom reservations of 56 px and 84 px respectively;
 - no new shell crash, hang, .NET, or WER events after promotion; and
 - zero handle growth during the idle performance sample.

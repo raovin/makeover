@@ -11,4 +11,9 @@
     <Description>Vesper Shell Menu Host</Description>
     <Version>1.1.2</Version>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\Shared\AiVisibilityPreference.cs" Link="Shared\AiVisibilityPreference.cs" />
+    <Compile Include="..\Shared\CoreAudioVolume.cs" Link="Shared\CoreAudioVolume.cs" />
+    <Compile Include="..\Shared\RollingLog.cs" Link="Shared\RollingLog.cs" />
+  </ItemGroup>
 </Project>

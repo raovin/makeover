@@ -7,15 +7,12 @@ internal static class NativeMethods
 {
     public const int WsExToolWindow = 0x00000080;
     public const int WsExNoActivate = 0x08000000;
-    public const int WmAppCommand = 0x0319;
     public const int WmContextMenu = 0x007B;
     private const int WmUser = 0x0400;
     // tailscale/walk allocates its first WalkNotifyIconSink message at
     // WM_USER + 3. This is used only after the live window class and owner
     // process have both been verified; failure is always a no-op.
     private const int WalkNotifyIconMessage = WmUser + 3;
-    public const int AppCommandVolumeUp = 10;
-    public const int AppCommandVolumeDown = 9;
     public const int SwRestore = 9;
     public const int SwpNoMove = 0x0002;
     public const int SwpNoSize = 0x0001;
@@ -115,9 +112,6 @@ internal static class NativeMethods
 
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
-
-    [DllImport("user32.dll")]
-    public static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -226,25 +220,17 @@ internal static class NativeMethods
 
             GetWindowThreadProcessId(window, out var processId);
             if (processId == 0) continue;
-            try
+            var livePath = MacMakeover.Shell.ProcessExecutablePath.TryRead(processId);
+            if (string.IsNullOrWhiteSpace(livePath) ||
+                !string.Equals(
+                    TrayAppProvider.NormalizeExecutablePath(livePath),
+                    expectedPath,
+                    StringComparison.OrdinalIgnoreCase))
             {
-                using var process = Process.GetProcessById((int)processId);
-                var livePath = process.MainModule?.FileName;
-                if (string.IsNullOrWhiteSpace(livePath) ||
-                    !string.Equals(
-                        TrayAppProvider.NormalizeExecutablePath(livePath),
-                        expectedPath,
-                        StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
+                continue;
+            }
 
-                matches.Add(window);
-            }
-            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or UnauthorizedAccessException)
-            {
-                // The owner can exit between enumeration and dispatch.
-            }
+            matches.Add(window);
         }
 
         // A GUID-to-window mapping is not exposed by Explorer. Tailscale's

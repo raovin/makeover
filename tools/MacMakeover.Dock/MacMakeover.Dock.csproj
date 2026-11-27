@@ -13,6 +13,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />
     <Content Include="..\..\config\native-taskbar-pins.json" Link="native-taskbar-pins.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

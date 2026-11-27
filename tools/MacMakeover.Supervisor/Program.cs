@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using MacMakeover.Shell;
 
 namespace MacMakeover.Supervisor;
 
@@ -21,6 +22,7 @@ internal static class Program
     {
         if (args.Any(arg => arg.Equals("--lifecycle-helper", StringComparison.OrdinalIgnoreCase)))
         {
+            RollingLog.SuppressForProcess();
             // A bounded, harmless child used only by --self-test. It never enters
             // the mutex/watchdog path or starts a scheduled task.
             Thread.Sleep(1500);
@@ -28,6 +30,7 @@ internal static class Program
         }
         if (args.Any(arg => arg.Equals("--self-test", StringComparison.OrdinalIgnoreCase)))
         {
+            RollingLog.SuppressForProcess();
             Environment.ExitCode = SupervisorSelfTest.Run() ? 0 : 2;
             return;
         }
@@ -86,10 +89,14 @@ internal static class Program
                 foreach (var component in Components)
                 {
                     var state = states[component.ProcessName];
-                    state.ReconcileIfMissing(now);
+                    var earlyExit = state.ReconcileIfMissing(now);
+                    if (earlyExit is { } crashRetry)
+                    {
+                        Log($"{component.ProcessName} exited before becoming stable; next launch attempt in {crashRetry.DelayMs} ms (failure streak {state.FailureStreak}).");
+                    }
                     if (state.Observer.IsRunning)
                     {
-                        state.Reset();
+                        state.ObserveRunning(now);
                         continue;
                     }
 
@@ -100,19 +107,11 @@ internal static class Program
                     var outcome = RequestTaskStart(component, state.Observer);
                     if (outcome == ComponentLaunchOutcome.Started)
                     {
-                        state.Reset();
+                        state.ObserveRunning(DateTime.UtcNow);
                         continue;
                     }
 
-                    var retry = SupervisorRetryPolicy.Decide(
-                        outcome,
-                        explorerReady: true,
-                        state.FailureStreak);
-                    var attemptCompletedUtc = DateTime.UtcNow;
-                    state.LastOutcome = retry.Outcome;
-                    state.FailureStreak = Math.Min(state.FailureStreak + 1, SupervisorRetryPolicy.MaxFailureStreak);
-                    state.NextAttemptUtc = SupervisorRetryPolicy.ScheduleNextAttemptUtc(attemptCompletedUtc, retry.DelayMs);
-                    state.NextObservationUtc = SupervisorRetryPolicy.ScheduleNextObservationUtc(attemptCompletedUtc);
+                    var retry = state.RecordFailure(outcome, DateTime.UtcNow);
                     Log($"{component.ProcessName} classified as {retry.Outcome}; next launch attempt in {retry.DelayMs} ms (failure streak {state.FailureStreak}).");
                 }
                 Thread.Sleep(500);
@@ -190,14 +189,11 @@ internal static class Program
 
     private static void Log(string message)
     {
-        try
-        {
-            File.AppendAllText(LogPath, $"{DateTimeOffset.Now:O} {message}{Environment.NewLine}");
-        }
-        catch (Exception exception) when (IsExpectedLogFailure(exception))
-        {
-            Trace.WriteLine("Supervisor logging unavailable: " + exception.Message);
-        }
+        RollingLog.AppendLine(
+            LogPath,
+            $"{DateTimeOffset.Now:O} {message}",
+            RollingLog.DefaultMaxBytes,
+            exception => Trace.WriteLine("Supervisor logging unavailable: " + exception.Message));
     }
 
     internal static bool TryCreateLogDirectory(string path)
@@ -226,6 +222,7 @@ internal enum ComponentLaunchOutcome
     Started,
     LauncherFailure,
     ChildStillAbsent,
+    ExitedEarly,
     ExplorerNotReady
 }
 
@@ -240,6 +237,7 @@ internal static class SupervisorRetryPolicy
     internal const int MaxBackoffMs = 30000;
     internal const int ExplorerProbeDelayMs = 5000;
     internal const int MissingProcessProbeDelayMs = 1000;
+    internal const int StableRunningPeriodMs = 30000;
     internal const int MaxFailureStreak = 6;
 
     internal static bool ShouldProbeExplorer(DateTime utcNow, DateTime nextProbeUtc) =>
@@ -307,20 +305,47 @@ internal sealed class ComponentWatchState
     internal int FailureStreak { get; set; }
     internal DateTime NextAttemptUtc { get; set; } = DateTime.MinValue;
     internal DateTime NextObservationUtc { get; set; } = DateTime.MinValue;
+    internal DateTime? RunningSinceUtc { get; private set; }
 
-    internal void ReconcileIfMissing(DateTime utcNow)
+    internal RetryDecision? ReconcileIfMissing(DateTime utcNow)
     {
-        if (Observer.IsRunning || utcNow < NextObservationUtc) return;
+        if (Observer.IsRunning) return null;
+        var earlyExit = ObserveMissing(utcNow);
+        if (utcNow < NextObservationUtc) return earlyExit;
         Observer.Refresh();
         NextObservationUtc = SupervisorRetryPolicy.ScheduleNextObservationUtc(utcNow);
+        return earlyExit;
     }
 
-    internal void Reset()
+    internal void ObserveRunning(DateTime utcNow)
     {
+        RunningSinceUtc ??= utcNow;
+        // A successful task start is not evidence of a healthy child. Retain
+        // the failure streak through short-lived restarts so crash loops back off.
+        if ((utcNow - RunningSinceUtc.Value).TotalMilliseconds < SupervisorRetryPolicy.StableRunningPeriodMs) return;
         LastOutcome = ComponentLaunchOutcome.Started;
         FailureStreak = 0;
         NextAttemptUtc = DateTime.MinValue;
         NextObservationUtc = DateTime.MinValue;
+    }
+
+    internal RetryDecision? ObserveMissing(DateTime utcNow)
+    {
+        if (RunningSinceUtc is not { } runningSince) return null;
+        RunningSinceUtc = null;
+        return (utcNow - runningSince).TotalMilliseconds < SupervisorRetryPolicy.StableRunningPeriodMs
+            ? RecordFailure(ComponentLaunchOutcome.ExitedEarly, utcNow)
+            : null;
+    }
+
+    internal RetryDecision RecordFailure(ComponentLaunchOutcome outcome, DateTime utcNow)
+    {
+        var retry = SupervisorRetryPolicy.Decide(outcome, explorerReady: true, FailureStreak);
+        LastOutcome = retry.Outcome;
+        FailureStreak = Math.Min(FailureStreak + 1, SupervisorRetryPolicy.MaxFailureStreak);
+        NextAttemptUtc = SupervisorRetryPolicy.ScheduleNextAttemptUtc(utcNow, retry.DelayMs);
+        NextObservationUtc = SupervisorRetryPolicy.ScheduleNextObservationUtc(utcNow);
+        return retry;
     }
 }
 
@@ -593,6 +618,7 @@ internal static class SupervisorSelfTest
         var lifecycle = RunProcessLifetimeSelfTest();
         var registrationFailure = RunProcessRegistrationFailureSelfTest();
         var loggingFailure = RunLogDirectoryFailureSelfTest();
+        var crashLoop = RunCrashLoopSelfTest();
 
         return taskNames.Length == 4 &&
                taskNames.Distinct().Count() == taskNames.Length &&
@@ -623,7 +649,42 @@ internal static class SupervisorSelfTest
                 !missingObserver.IsRunning &&
                 lifecycle &&
                 registrationFailure &&
-                loggingFailure;
+                loggingFailure &&
+                crashLoop &&
+                RollingLog.SelfTest();
+    }
+
+    private static bool RunCrashLoopSelfTest()
+    {
+        var now = new DateTime(2026, 10, 13, 12, 0, 0, DateTimeKind.Utc);
+        var state = new ComponentWatchState("MacMakeover.SelfTest.Missing", Process.GetCurrentProcess().SessionId);
+        using var observer = state.Observer;
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            state.ObserveRunning(now);
+            state.ObserveRunning(now.AddMilliseconds(500));
+            var retry = state.ObserveMissing(now.AddSeconds(1));
+            if (retry is not { Outcome: ComponentLaunchOutcome.ExitedEarly } ||
+                retry.Value.DelayMs != SupervisorRetryPolicy.NextBackoffMs(attempt) ||
+                state.FailureStreak != Math.Min(attempt + 1, SupervisorRetryPolicy.MaxFailureStreak) ||
+                state.NextAttemptUtc != now.AddSeconds(1).AddMilliseconds(retry.Value.DelayMs) ||
+                state.ObserveMissing(now.AddSeconds(2)) is not null) return false;
+            now = state.NextAttemptUtc;
+        }
+
+        state.ObserveRunning(now);
+        state.ObserveRunning(now.AddMilliseconds(SupervisorRetryPolicy.StableRunningPeriodMs - 1));
+        if (state.FailureStreak == 0) return false;
+        state.ObserveRunning(now.AddMilliseconds(SupervisorRetryPolicy.StableRunningPeriodMs));
+        if (state.FailureStreak != 0 || state.NextAttemptUtc != DateTime.MinValue) return false;
+        if (state.ObserveMissing(now.AddMinutes(1)) is not null) return false;
+
+        // A failed launcher followed by an unstable successful start must retain
+        // both failures; the next backoff is two seconds, not one again.
+        state.RecordFailure(ComponentLaunchOutcome.LauncherFailure, now.AddMinutes(2));
+        state.ObserveRunning(now.AddMinutes(2).AddSeconds(1));
+        var afterLauncherFailure = state.ObserveMissing(now.AddMinutes(2).AddSeconds(2));
+        return afterLauncherFailure?.DelayMs == 2000 && state.FailureStreak == 2;
     }
 
     private static bool RunLogDirectoryFailureSelfTest()

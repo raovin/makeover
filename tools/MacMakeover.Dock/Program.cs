@@ -1,3 +1,4 @@
+using MacMakeover.Shell;
 using Microsoft.Win32;
 using System.Diagnostics;
 using System.Drawing.Drawing2D;
@@ -13,6 +14,55 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args.Any(value =>
+                value.Equals("--activation-test", StringComparison.OrdinalIgnoreCase) ||
+                value.Equals("--activation-window-test", StringComparison.OrdinalIgnoreCase) ||
+                value.Equals("--activation-window-test-interactive", StringComparison.OrdinalIgnoreCase) ||
+                value.Equals("--responsiveness-test", StringComparison.OrdinalIgnoreCase) ||
+                value.Equals("--mode-test", StringComparison.OrdinalIgnoreCase) ||
+                value.Equals("--quit-test", StringComparison.OrdinalIgnoreCase) ||
+                value.Equals("--lifecycle-test", StringComparison.OrdinalIgnoreCase) ||
+                value.Equals("--regression-test", StringComparison.OrdinalIgnoreCase) ||
+                value.Equals("--self-test", StringComparison.OrdinalIgnoreCase) ||
+                value.Equals("--snapshot-running", StringComparison.OrdinalIgnoreCase) ||
+                value.Equals("--export-icons", StringComparison.OrdinalIgnoreCase) ||
+                value.StartsWith("--probe-window", StringComparison.OrdinalIgnoreCase) ||
+                value.StartsWith("--activation-", StringComparison.OrdinalIgnoreCase) ||
+                value.StartsWith("--quit-probe", StringComparison.OrdinalIgnoreCase)))
+        {
+            RollingLog.SuppressForProcess();
+        }
+        if (AppWindowActivationTests.TryRunProbe(args)) return;
+        if (args.Contains("--activation-test", StringComparer.OrdinalIgnoreCase) ||
+            args.Contains("--activation-window-test", StringComparer.OrdinalIgnoreCase) ||
+            args.Contains("--activation-window-test-interactive", StringComparer.OrdinalIgnoreCase))
+        {
+            ApplicationConfiguration.Initialize();
+            Environment.ExitCode = args.Contains("--activation-test", StringComparer.OrdinalIgnoreCase)
+                ? AppWindowActivationTests.Run()
+                : AppWindowActivationTests.RunWindowTests(args.Contains("--activation-window-test-interactive", StringComparer.OrdinalIgnoreCase));
+            return;
+        }
+        if (args.Contains("--responsiveness-test", StringComparer.OrdinalIgnoreCase))
+        {
+            ApplicationConfiguration.Initialize();
+            Environment.ExitCode = DockResponsivenessTests.Run();
+            return;
+        }
+        if (DockModeCommands.TryRun(args)) return;
+        if (AppQuitTests.TryRunProbe(args)) return;
+        if (args.Any(value => value.Equals("--quit-test", StringComparison.OrdinalIgnoreCase)))
+        {
+            ApplicationConfiguration.Initialize();
+            Environment.ExitCode = AppQuitTests.Run();
+            return;
+        }
+        if (args.Any(value => value.Equals("--lifecycle-test", StringComparison.OrdinalIgnoreCase)))
+        {
+            ApplicationConfiguration.Initialize();
+            Environment.ExitCode = DockLifecycleTests.Run();
+            return;
+        }
         var hungProbeWindowArgument = Array.FindIndex(
             args,
             value => value.Equals("--probe-window-hung", StringComparison.OrdinalIgnoreCase));
@@ -163,6 +213,8 @@ internal static class DockRegressionTests
             if (!TestStaleSystemPinPolicy()) return 9;
             if (!TestDockPointerInput()) return 17;
             if (!DockHoverAnimationTests.Run()) return 18;
+            if (DockLifecycleTests.Run() != 0) return 19;
+            if (AppQuitTests.Run() != 0) return 20;
             if (!TestPackagedPinIdentity()) return 16;
             if (!TestDisplayRebuildPolicy()) return 10;
             if (!TestExecutableIdentityMatching()) return 11;
@@ -312,7 +364,14 @@ internal static class DockRegressionTests
             outsideClickMonitor.DismissAt(outsidePoint);
             var disposed = WaitUntil(() => menu.IsDisposed, TimeSpan.FromSeconds(2));
             if (!disposed) menu.Dispose();
-            return disposed && threadException is null;
+            if (!disposed || threadException is not null) return false;
+
+            using var openMenu = DockForm.BuildContextMenu(item);
+            using var openMonitor = DockForm.DisposeAfterClose(owner, openMenu);
+            openMenu.Show(owner, Point.Empty);
+            if (!openMonitor.IsActive) return false;
+            owner.Dispose();
+            return openMenu.IsDisposed && !openMonitor.IsActive && threadException is null;
         }
         finally
         {
@@ -1028,229 +1087,6 @@ internal static class DockRegressionTests
     }
 }
 
-internal sealed class DockContext : ApplicationContext
-{
-    private readonly bool _preview;
-    private readonly bool _previewAll;
-    private readonly bool _previewHover;
-    private readonly List<DockForm> _forms = [];
-    private readonly List<WorkAreaGapForm> _gapForms = [];
-    private readonly List<IntPtr> _taskbars = [];
-    private readonly System.Windows.Forms.Timer _taskbarGuard = new() { Interval = 1500 };
-    private readonly System.Windows.Forms.Timer _displayRebuildTimer = new()
-    {
-        Interval = DockDisplayRebuildPolicy.DebounceMilliseconds
-    };
-    private readonly int _uiThreadId = Environment.CurrentManagedThreadId;
-    private readonly RegisteredWaitHandle _exitRegistration;
-    private readonly DockExitRequestState _exitRequest = new();
-    private DockForm? _dispatcher;
-    private bool _rebuilding;
-    private int _displayRebuildPending;
-    private volatile bool _exiting;
-
-    public DockContext(bool preview, bool previewAll, bool previewHover, EventWaitHandle exit)
-    {
-        _preview = preview;
-        _previewAll = previewAll;
-        _previewHover = previewHover;
-        if (!preview)
-        {
-            HideWindowsTaskbars();
-            _taskbarGuard.Tick += (_, _) => MaintainShellSurfaces();
-            _taskbarGuard.Start();
-        }
-        SystemEvents.DisplaySettingsChanged += OnDisplayChanged;
-        _displayRebuildTimer.Tick += (_, _) => RebuildAfterDisplayChange();
-        BuildForms();
-        _exitRegistration = ThreadPool.RegisterWaitForSingleObject(exit, (_, _) =>
-        {
-            // The wait callback is a thread-pool callback. Do not enumerate the UI-owned
-            // form list here: display rebuilds and FormClosed handlers can mutate it at
-            // the same time. Keep one volatile dispatcher reference and treat teardown
-            // races as a normal no-op.
-            _exitRequest.Request();
-            if (_exiting) return;
-            var dispatcher = Volatile.Read(ref _dispatcher);
-            if (dispatcher is null || dispatcher.IsDisposed || !dispatcher.IsHandleCreated) return;
-            try
-            {
-                dispatcher.BeginInvoke(new Action(DispatchPendingExit));
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-            catch (InvalidOperationException)
-            {
-            }
-        }, null, Timeout.Infinite, true);
-    }
-
-    private void BuildForms()
-    {
-        var apps = PinnedApp.Load();
-        var screens = _preview && !_previewAll
-            ? Screen.AllScreens.Where(screen => screen.Primary)
-            : Screen.AllScreens.AsEnumerable();
-        foreach (var screen in screens)
-        {
-            if (!_preview)
-            {
-                var gapForm = new WorkAreaGapForm(screen);
-                _gapForms.Add(gapForm);
-                gapForm.Show();
-            }
-            var form = new DockForm(screen, apps, _preview, _previewHover);
-            form.FormClosed += (_, _) =>
-            {
-                _forms.Remove(form);
-                if (ReferenceEquals(Volatile.Read(ref _dispatcher), form))
-                {
-                    Volatile.Write(ref _dispatcher,
-                        _forms.FirstOrDefault(candidate => candidate.IsHandleCreated && !candidate.IsDisposed));
-                }
-                if (!_rebuilding && !_exiting && _forms.Count == 0) ExitThread();
-            };
-            _forms.Add(form);
-            if (Volatile.Read(ref _dispatcher) is null) Volatile.Write(ref _dispatcher, form);
-            form.Show();
-        }
-        if (!_preview) HideWindowsTaskbars();
-    }
-
-    private void OnDisplayChanged(object? sender, EventArgs e)
-    {
-        if (!DockDisplayRebuildPolicy.ShouldSchedule(_exiting)) return;
-        // SystemEvents.DisplaySettingsChanged is not guaranteed to run on the
-        // WinForms thread. Read only the stable dispatcher reference here.
-        var dispatcher = Volatile.Read(ref _dispatcher);
-        // During teardown both form lists are intentionally empty. The active
-        // rebuild enumerates current screens, so coalesce this notification by
-        // ignoring it rather than touching the UI timer from SystemEvents' thread.
-        if (!DockDisplayRebuildPolicy.ShouldHandleDisplayChange(_exiting, dispatcher is not null)) return;
-        if (dispatcher!.InvokeRequired)
-        {
-            if (Interlocked.Exchange(ref _displayRebuildPending, 1) != 0) return;
-            try
-            {
-                dispatcher.BeginInvoke(new Action(ScheduleDisplayRebuild));
-            }
-            catch (InvalidOperationException) { Interlocked.Exchange(ref _displayRebuildPending, 0); }
-            return;
-        }
-        ScheduleDisplayRebuild();
-    }
-
-    private void ScheduleDisplayRebuild()
-    {
-        if (!DockDisplayRebuildPolicy.IsUiThread(_uiThreadId, Environment.CurrentManagedThreadId) ||
-            !DockDisplayRebuildPolicy.ShouldSchedule(_exiting)) return;
-        Interlocked.Exchange(ref _displayRebuildPending, 1);
-        _displayRebuildTimer.Stop();
-        _displayRebuildTimer.Start();
-    }
-
-    private void RebuildAfterDisplayChange()
-    {
-        if (!DockDisplayRebuildPolicy.IsUiThread(_uiThreadId, Environment.CurrentManagedThreadId)) return;
-        _displayRebuildTimer.Stop();
-        var pending = Interlocked.Exchange(ref _displayRebuildPending, 0) != 0;
-        if (!DockDisplayRebuildPolicy.ShouldRebuild(_exiting, _rebuilding, pending)) return;
-
-        if (_rebuilding) return;
-        _rebuilding = true;
-        try
-        {
-            DisposeFormsForRebuild();
-            BuildForms();
-        }
-        finally
-        {
-            _rebuilding = false;
-            DispatchPendingExit();
-        }
-    }
-
-    private void DispatchPendingExit()
-    {
-        var dispatcherAvailable =
-            Volatile.Read(ref _dispatcher) is { IsDisposed: false, IsHandleCreated: true };
-        var onUiThread = DockDisplayRebuildPolicy.IsUiThread(
-            _uiThreadId,
-            Environment.CurrentManagedThreadId);
-        if (!_exitRequest.ShouldDispatch(_exiting, dispatcherAvailable) &&
-            !_exitRequest.ShouldDispatchOnUiThread(_exiting, onUiThread))
-        {
-            return;
-        }
-
-        if (_exitRequest.TryConsume()) ExitThread();
-    }
-
-    private void DisposeFormsForRebuild()
-    {
-        // This method is called only on the WinForms UI thread. The explicit
-        // ABM_REMOVE above runs while each reservation HWND is valid; Close and
-        // Dispose then synchronously finish handle destruction before BuildForms
-        // can issue ABM_NEW for replacement monitors.
-        var oldGapForms = _gapForms.ToArray();
-        _gapForms.Clear();
-        foreach (var gapForm in oldGapForms)
-        {
-            gapForm.ReleaseAppBarForDisplayRebuild();
-            if (!gapForm.IsDisposed) gapForm.Close();
-            if (!gapForm.IsDisposed) gapForm.Dispose();
-        }
-
-        var oldForms = _forms.ToArray();
-        _forms.Clear();
-        Volatile.Write(ref _dispatcher, null);
-        foreach (var form in oldForms)
-        {
-            if (!form.IsDisposed) form.Close();
-            if (!form.IsDisposed) form.Dispose();
-        }
-    }
-
-    private void HideWindowsTaskbars()
-    {
-        NativeMethods.EnumWindows((window, _) =>
-        {
-            var name = new System.Text.StringBuilder(64);
-            NativeMethods.GetClassName(window, name, name.Capacity);
-            if (name.ToString() is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")
-            {
-                if (!_taskbars.Contains(window)) _taskbars.Add(window);
-                if (NativeMethods.IsWindowVisible(window)) NativeMethods.ShowWindow(window, NativeMethods.SwHide);
-            }
-            return true;
-        }, IntPtr.Zero);
-        foreach (var gapForm in _gapForms) gapForm.EnsureReserved();
-    }
-
-    private void MaintainShellSurfaces()
-    {
-        HideWindowsTaskbars();
-        foreach (var form in _forms) form.EnsureVisible();
-    }
-
-    protected override void ExitThreadCore()
-    {
-        if (_exiting) return;
-        _exiting = true;
-        _exitRequest.TryConsume();
-        SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
-        _exitRegistration.Unregister(null);
-        _taskbarGuard.Stop();
-        _taskbarGuard.Dispose();
-        _displayRebuildTimer.Stop();
-        _displayRebuildTimer.Dispose();
-        DisposeFormsForRebuild();
-        foreach (var taskbar in _taskbars) NativeMethods.ShowWindow(taskbar, NativeMethods.SwShow);
-        base.ExitThreadCore();
-    }
-}
-
 internal static class DockDisplayRebuildPolicy
 {
     internal const int DebounceMilliseconds = 200;
@@ -1458,9 +1294,12 @@ internal sealed class WorkAreaGapForm : Form
 
     /// <summary>Last recovery outcome for diagnostics; not a Win32 integration assertion surface.</summary>
     internal string LastRecoveryStatus { get; private set; } = AppBarRecoveryPolicy.FormatStatus("idle");
+    internal string ReservationDiagnostics =>
+        DockModeDiagnostics.DescribeReservation(_screen, ExpectedReservation(), LastRecoveryStatus);
 
     public WorkAreaGapForm(Screen screen)
     {
+        Text = "Vesper Dock Work Area";
         _screen = screen;
         _callbackMessage = NativeMethods.RegisterWindowMessage($"MacMakeover.Dock.WorkAreaGap.{Environment.ProcessId}.{screen.DeviceName}");
         _taskbarCreatedMessage = NativeMethods.RegisterWindowMessage("TaskbarCreated");
@@ -1736,6 +1575,9 @@ internal sealed class WorkAreaGapForm : Form
         if (AppBarRecoveryPolicy.ShouldContinue(_registered, ActualReservation() == ExpectedReservation()))
             StartRecoveryCycle();
     }
+
+    internal bool ReservationReady => !IsDisposed && IsHandleCreated && _registered &&
+        ActualReservation() == ExpectedReservation();
 
     private int ActualReservation() => _screen.Bounds.Bottom - _screen.WorkingArea.Bottom;
 
@@ -2160,6 +2002,7 @@ internal sealed class DockForm : Form
     private readonly System.Windows.Forms.Timer _stateTimer = new() { Interval = 1000 };
     private readonly System.Windows.Forms.Timer _hoverAnimationTimer = new() { Interval = 15 };
     private readonly DockPointerState _pointer = new();
+    private ContextMenuStrip? _appMenu;
     private List<DockItem>? _dragOriginalPinnedItems;
     private Rectangle _frame;
     private float _visualScale = 1F;
@@ -2167,6 +2010,15 @@ internal sealed class DockForm : Form
     private int _refreshInFlight;
     private int _refreshQueued;
     private int _refreshGeneration;
+    private bool _aiHidden;
+    private bool _finishingPointer;
+    private bool _reloadPinsPending;
+    private (IReadOnlyList<ProcessIdentity> Processes, IReadOnlyList<RunningAppSnapshot> Apps, int Generation)? _deferredState;
+    private Bitmap? _backgroundCache;
+    private (Size ClientSize, Rectangle Frame, Rectangle ScreenBounds, float VisualScale, int Top, long WallpaperVersion) _backgroundKey;
+    private int _backgroundRenderCount;
+
+    internal int BackgroundRenderCount => _backgroundRenderCount;
 
     internal static string WindowTitle(bool preview) =>
         preview ? "Vesper Dock Preview" : "Vesper Dock";
@@ -2176,6 +2028,7 @@ internal sealed class DockForm : Form
         _screen = screen;
         _preview = preview;
         _pinnedApps = apps;
+        _aiHidden = AiVisibilityPreference.IsHidden();
         Text = WindowTitle(preview);
         AutoScaleMode = AutoScaleMode.None;
         StartPosition = FormStartPosition.Manual;
@@ -2184,9 +2037,10 @@ internal sealed class DockForm : Form
         TopMost = true;
         BackColor = Color.FromArgb(16, 18, 28);
         DoubleBuffered = true;
-        foreach (var app in apps)
+        foreach (var app in DockAiApps.VisiblePins(apps, _aiHidden))
         {
             var item = new DockItem(app, IconSize);
+            AttachItem(item);
             _items.Add(item);
             _pinnedItems.Add(item);
         }
@@ -2202,6 +2056,7 @@ internal sealed class DockForm : Form
         MouseCaptureChanged += OnDockMouseCaptureChanged;
         Shown += (_, _) =>
         {
+            RequestArtwork();
             Location = _screen.Bounds.Location;
             BeginInvoke(new Action(() =>
             {
@@ -2210,7 +2065,7 @@ internal sealed class DockForm : Form
             }));
         };
         DpiChanged += (_, _) => BeginInvoke(new Action(PositionDock));
-        _stateTimer.Tick += (_, _) => RefreshDockState();
+        _stateTimer.Tick += (_, _) => OnDockStateTick();
         _stateTimer.Start();
         _hoverAnimationTimer.Tick += OnHoverAnimationTick;
         DockPinStore.Changed += OnPinsChanged;
@@ -2286,20 +2141,50 @@ internal sealed class DockForm : Form
                 scale);
         }
         using var path = Rounded(_frame, (int)Math.Round(14 * scale));
+        var previousRegion = Region;
         Region = new Region(path);
+        previousRegion?.Dispose();
+        InvalidateBackgroundCache();
         Invalidate();
     }
 
+    private void InvalidateBackgroundCache()
+    {
+        _backgroundCache?.Dispose();
+        _backgroundCache = null;
+    }
+
+    internal void RenderBackgroundForTest(PaintEventArgs e) => OnPaintBackground(e);
+
     protected override void OnPaintBackground(PaintEventArgs e)
     {
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        WallpaperSlice.Draw(e.Graphics, ClientRectangle, _screen.Bounds, Bounds.Top);
+        if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
+        var key = (ClientSize, _frame, _screen.Bounds, _visualScale, Bounds.Top, WallpaperSlice.Version);
+        if (_backgroundCache is null || _backgroundKey != key)
+        {
+            var next = new Bitmap(ClientSize.Width, ClientSize.Height, PixelFormat.Format32bppPArgb);
+            using (var graphics = Graphics.FromImage(next))
+            {
+                graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                WallpaperSlice.Draw(graphics, ClientRectangle, _screen.Bounds, Bounds.Top);
+                DrawDockFrame(graphics);
+            }
+            _backgroundCache?.Dispose();
+            _backgroundCache = next;
+            _backgroundKey = key;
+            _backgroundRenderCount++;
+        }
+        e.Graphics.DrawImageUnscaled(_backgroundCache, 0, 0);
+    }
+
+    private void DrawDockFrame(Graphics graphics)
+    {
         if (_frame.Width <= 0 || _frame.Height <= 0) return;
         using var framePath = Rounded(_frame, (int)Math.Round(14 * _visualScale));
         using var brush = new LinearGradientBrush(_frame, Color.FromArgb(250, 38, 42, 48), Color.FromArgb(252, 24, 27, 32), LinearGradientMode.Vertical);
-        e.Graphics.FillPath(brush, framePath);
+        graphics.FillPath(brush, framePath);
         using var outline = new Pen(Color.FromArgb(54, 208, 214, 222), Math.Max(1, _visualScale));
-        e.Graphics.DrawPath(outline, framePath);
+        graphics.DrawPath(outline, framePath);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -2379,13 +2264,17 @@ internal sealed class DockForm : Form
 
     private void OnDockMouseUp(object? sender, MouseEventArgs e)
     {
+        _finishingPointer = true;
+        try
+        {
         var releasedIndex = _items.FindIndex(candidate => candidate.Bounds.Contains(e.Location));
         var completion = _pointer.Complete(releasedIndex, e.Button);
 
         if (completion.WasReordered && _frame.Contains(e.Location))
         {
             _dragOriginalPinnedItems = null;
-            DockPinStore.Reorder(_pinnedItems.Where(i => i.IsPinned).Select(i => i.Name));
+            var visibleOrder = _pinnedItems.Select(item => item.Name).ToArray();
+            DockPinStore.Reorder(_aiHidden ? DockAiApps.MergePinOrder(_pinnedApps, visibleOrder) : visibleOrder);
         }
         else if (completion.WasDragging && !_frame.Contains(e.Location))
         {
@@ -2411,21 +2300,63 @@ internal sealed class DockForm : Form
             var item = _items[completion.ContextMenuIndex];
             var menu = BuildContextMenu(item);
             DisposeAfterClose(this, menu);
+            _appMenu = menu;
+            menu.Disposed += (_, _) =>
+            {
+                if (ReferenceEquals(_appMenu, menu)) _appMenu = null;
+            };
             menu.Show(this, e.Location);
+        }
+        }
+        finally
+        {
+            _finishingPointer = false;
+            ApplyDeferredState();
         }
     }
 
     private void OnDockMouseCaptureChanged(object? sender, EventArgs e)
     {
-        if (!Capture) CancelPointerGesture();
+        if (!Capture && !_finishingPointer) CancelPointerGesture();
     }
 
-    private void CancelPointerGesture(bool restoreDrag = true)
+    private void CancelPointerGesture(bool restoreDrag = true, bool applyDeferred = true)
     {
         if (restoreDrag && _pointer.IsDragging) RestoreDragOrder();
         else _dragOriginalPinnedItems = null;
         _pointer.Cancel();
         if (Capture) Capture = false;
+        if (applyDeferred && !_finishingPointer) ApplyDeferredState();
+    }
+
+    private void ApplyDeferredState()
+    {
+        if (_reloadPinsPending && !IsDisposed && !Disposing)
+        {
+            _reloadPinsPending = false;
+            _deferredState = null;
+            ReloadPins();
+            return;
+        }
+        var pending = _deferredState;
+        _deferredState = null;
+        if (pending is { } state && !IsDisposed && !Disposing)
+            ApplyDockState(state.Processes, state.Apps, state.Generation, completesCapture: false);
+    }
+
+    private void AttachItem(DockItem item)
+    {
+        item.ActivationFailed += message =>
+        {
+            if (!IsDisposed && !Disposing && IsHandleCreated)
+                _toolTip.Show(message, this, new Point(item.Bounds.Left, Math.Max(0, item.Bounds.Top)), 4000);
+        };
+    }
+
+    private void RequestArtwork()
+    {
+        if (!IsHandleCreated || IsDisposed || Disposing) return;
+        foreach (var item in _items) item.RequestArtwork(this);
     }
 
     private void RestoreDragOrder()
@@ -2496,6 +2427,11 @@ internal sealed class DockForm : Form
     internal static ContextMenuOutsideClickMonitor DisposeAfterClose(Control dispatcher, ContextMenuStrip menu)
     {
         var outsideClickMonitor = new ContextMenuOutsideClickMonitor(dispatcher, menu);
+        // A display rebuild can destroy the dispatcher before its queued menu
+        // disposal runs. The menu and its outside-click hook must end with it.
+        EventHandler disposeWithOwner = (_, _) => menu.Dispose();
+        dispatcher.Disposed += disposeWithOwner;
+        menu.Disposed += (_, _) => dispatcher.Disposed -= disposeWithOwner;
         menu.Closed += (_, _) =>
         {
             outsideClickMonitor.Dispose();
@@ -2512,29 +2448,23 @@ internal sealed class DockForm : Form
         return outsideClickMonitor;
     }
 
-    internal static ContextMenuStrip BuildContextMenu(DockItem item)
+    internal static ContextMenuStrip BuildContextMenu(DockItem item, Func<string, bool>? confirmQuit = null)
     {
-        var menu = new ContextMenuStrip
-        {
-            BackColor = Color.FromArgb(30, 35, 46),
-            ForeColor = Color.White,
-            ShowImageMargin = false,
-            ShowCheckMargin = false
-        };
+        var menu = new DockContextMenu();
         var foregroundWindow = NativeMethods.GetForegroundWindow();
         var windows = item.OpenWindows();
         foreach (var window in windows)
         {
             var formattedTitle = FormatWindowTitle(window.Title);
-            var entry = new ToolStripMenuItem(
-                window.Handle == foregroundWindow ? $"✓ {formattedTitle}" : formattedTitle)
+            var entry = new ToolStripMenuItem(formattedTitle)
             {
                 Tag = window.Handle,
+                Checked = window.Handle == foregroundWindow,
                 ToolTipText = window.Title
             };
-            entry.Click += (_, _) =>
+            entry.Click += async (_, _) =>
             {
-                if (!item.ActivateWindow(window.Handle)) System.Media.SystemSounds.Exclamation.Play();
+                if (!await item.ActivateWindowAsync(window.Window)) System.Media.SystemSounds.Exclamation.Play();
             };
             menu.Items.Add(entry);
         }
@@ -2557,8 +2487,27 @@ internal sealed class DockForm : Form
                 if (!item.Close()) System.Media.SystemSounds.Exclamation.Play();
             });
         }
+        var quitTarget = item.QuitTarget;
+        if (quitTarget is not null && AppQuitter.IsRunning(quitTarget))
+        {
+            if (!item.CanClose) menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Quit application…", null, async (_, _) =>
+            {
+                var result = await AppQuitter.QuitAsync(quitTarget, confirmQuit ?? ConfirmQuitApplication);
+                if (result == AppQuitResult.Failed)
+                {
+                    MessageBox.Show($"{quitTarget.Name} could not be stopped completely. Try End task in Task Manager.",
+                        "Vesper Dock", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            });
+        }
         return menu;
     }
+
+    private static bool ConfirmQuitApplication(string name) =>
+        MessageBox.Show($"Quit {name} completely?\n\nUnsaved changes may be lost.",
+            "Quit application", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2) == DialogResult.Yes;
 
     internal static string FormatWindowTitle(string title)
     {
@@ -2582,21 +2531,73 @@ internal sealed class DockForm : Form
 
     private void ReloadPins()
     {
+        if (IsDisposed) return;
+        ReconcilePins(PinnedApp.Load(), _aiHidden);
+    }
+
+    private void OnDockStateTick()
+    {
+        if (IsDisposed) return;
+        var aiHidden = AiVisibilityPreference.IsHidden();
+        if (aiHidden == _aiHidden)
+        {
+            RefreshDockState();
+            return;
+        }
+        ReconcilePins(_reloadPinsPending ? PinnedApp.Load() : _pinnedApps, aiHidden);
+    }
+
+    private void ReconcilePins(IReadOnlyList<PinnedApp> pins, bool aiHidden)
+    {
+        var visibilityChanged = aiHidden != _aiHidden;
+        var visiblePins = DockAiApps.VisiblePins(pins, aiHidden);
+        if (!visibilityChanged && _pointer.HasPress)
+        {
+            var pressed = _pointer.PressedItemIndex < _items.Count ? _items[_pointer.PressedItemIndex] : null;
+            if (pressed is not null && (pressed.PinnedDefinition is not { } definition || visiblePins.Any(definition.HasSameIdentity)))
+            {
+                _reloadPinsPending = true;
+                return;
+            }
+        }
+        _reloadPinsPending = false;
+        _deferredState = null;
         Interlocked.Increment(ref _refreshGeneration);
-        CancelPointerGesture();
+        CancelPointerGesture(applyDeferred: false);
+        if (visibilityChanged)
+        {
+            _appMenu?.Close();
+            if (IsHandleCreated) _toolTip.Hide(this);
+        }
         _hoverAnimationTimer.Stop();
         _hoveredItem = -1;
-        foreach (var item in _items) item.Dispose();
-        _items.Clear();
-        _pinnedItems.Clear();
-        _runningItems.Clear();
-        _pinnedApps = PinnedApp.Load();
-        foreach (var app in _pinnedApps)
+        Cursor = Cursors.Default;
+        _toolTip.SetToolTip(this, string.Empty);
+        var pinnedItems = DockPinReconciler.Reconcile(_pinnedItems, visiblePins, app =>
         {
             var item = new DockItem(app, IconSize);
-            _items.Add(item);
-            _pinnedItems.Add(item);
+            AttachItem(item);
+            return item;
+        });
+        _items.Clear();
+        _pinnedItems.Clear();
+        _pinnedItems.AddRange(pinnedItems);
+        _aiHidden = aiHidden;
+        // Keep hidden pin positions and reuse resolved definitions from surviving items.
+        var visibleDefinitions = pinnedItems.ToDictionary(item => item.Name, item => item.PinnedDefinition!,
+            StringComparer.OrdinalIgnoreCase);
+        _pinnedApps = pins.Select(pin => visibleDefinitions.GetValueOrDefault(pin.Name) ?? pin).ToArray();
+        foreach (var key in _runningItems.Keys.ToArray())
+        {
+            var item = _runningItems[key];
+            if (!(aiHidden && item.IsRunningAiApp) && !item.MatchesAnyPin(_pinnedApps)) continue;
+            item.Dispose();
+            _runningItems.Remove(key);
         }
+        _items.AddRange(_pinnedItems);
+        _items.AddRange(_runningItems.Values);
+        foreach (var item in _items) item.SnapHoverTarget(false);
+        RequestArtwork();
         RefreshDockState();
         PositionDock();
     }
@@ -2612,6 +2613,7 @@ internal sealed class DockForm : Form
     private void RefreshDockState()
     {
         if (IsDisposed) return;
+        RequestArtwork();
         if (Interlocked.CompareExchange(ref _refreshInFlight, 1, 0) != 0)
         {
             Interlocked.Exchange(ref _refreshQueued, 1);
@@ -2666,7 +2668,8 @@ internal sealed class DockForm : Form
     private void ApplyDockState(
         IReadOnlyList<ProcessIdentity> runningProcesses,
         IReadOnlyList<RunningAppSnapshot> snapshots,
-        int generation)
+        int generation,
+        bool completesCapture = true)
     {
         try
         {
@@ -2676,6 +2679,23 @@ internal sealed class DockForm : Form
                 // Pin reload or display rebuild invalidated this snapshot; request a fresh one.
                 Interlocked.Exchange(ref _refreshQueued, 1);
                 return;
+            }
+
+            snapshots = DockAiApps.VisibleRunningApps(snapshots, _aiHidden);
+            if (_pointer.HasPress)
+            {
+                var pressed = _pointer.PressedItemIndex < _items.Count ? _items[_pointer.PressedItemIndex] : null;
+                var pressedRunningKey = _runningItems.FirstOrDefault(pair => ReferenceEquals(pair.Value, pressed)).Key;
+                if (pressed is null || pressedRunningKey is not null && !snapshots.Any(app => app.Key.Equals(pressedRunningKey, StringComparison.OrdinalIgnoreCase)))
+                {
+                    _deferredState = null;
+                    CancelPointerGesture(applyDeferred: false);
+                }
+                else
+                {
+                    _deferredState = (runningProcesses, snapshots, generation);
+                    return;
+                }
             }
 
             var visualChanged = false;
@@ -2690,7 +2710,6 @@ internal sealed class DockForm : Form
                                     snapshots.Any(snapshot => !_runningItems.ContainsKey(snapshot.Key));
             if (membershipChanged)
             {
-                CancelPointerGesture();
                 SetHoveredItem(-1);
             }
             foreach (var staleKey in _runningItems.Keys.Where(key => !currentKeys.Contains(key)).ToArray())
@@ -2711,6 +2730,7 @@ internal sealed class DockForm : Form
                 }
 
                 var item = new DockItem(snapshot, IconSize);
+                AttachItem(item);
                 _runningItems.Add(snapshot.Key, item);
                 _items.Add(item);
                 layoutChanged = true;
@@ -2718,6 +2738,7 @@ internal sealed class DockForm : Form
 
             if (layoutChanged) PositionDock();
             else if (visualChanged) Invalidate();
+            RequestArtwork();
         }
         catch (ObjectDisposedException)
         {
@@ -2725,10 +2746,13 @@ internal sealed class DockForm : Form
         }
         finally
         {
+            if (completesCapture)
+            {
             Interlocked.Exchange(ref _refreshInFlight, 0);
             if (!IsDisposed && Interlocked.Exchange(ref _refreshQueued, 0) == 1)
             {
                 RefreshDockState();
+            }
             }
         }
     }
@@ -2738,12 +2762,14 @@ internal sealed class DockForm : Form
         if (disposing)
         {
             Interlocked.Increment(ref _refreshGeneration);
-            CancelPointerGesture(restoreDrag: false);
+            _deferredState = null;
+            CancelPointerGesture(restoreDrag: false, applyDeferred: false);
             DockPinStore.Changed -= OnPinsChanged;
             _stateTimer.Dispose();
             _hoverAnimationTimer.Stop();
             _hoverAnimationTimer.Dispose();
             _toolTip.Dispose();
+            InvalidateBackgroundCache();
             foreach (var item in _items) item.Dispose();
         }
         base.Dispose(disposing);
@@ -2752,31 +2778,73 @@ internal sealed class DockForm : Form
 
 internal static class WallpaperSlice
 {
-    private static readonly Image? Wallpaper = LoadWallpaper();
+    private static readonly object Gate = new();
+    private static Image? _wallpaper;
+    private static bool _loaded;
+    private static long _version = 1;
+    private static int _subscribed;
+
+    public static long Version
+    {
+        get
+        {
+            EnsureSubscribed();
+            return Volatile.Read(ref _version);
+        }
+    }
+
+    private static void EnsureSubscribed()
+    {
+        if (Interlocked.Exchange(ref _subscribed, 1) == 0)
+        {
+            SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+        }
+    }
+
+    private static void OnUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category != UserPreferenceCategory.Desktop) return;
+        lock (Gate)
+        {
+            _wallpaper?.Dispose();
+            _wallpaper = null;
+            _loaded = false;
+            Interlocked.Increment(ref _version);
+        }
+    }
 
     public static void Draw(Graphics graphics, Rectangle target, Rectangle screenBounds, int absoluteTop)
     {
-        if (Wallpaper is null)
+        EnsureSubscribed();
+        lock (Gate)
         {
-            using var fallback = new SolidBrush(Color.FromArgb(16, 18, 28));
-            graphics.FillRectangle(fallback, target);
-            return;
-        }
+            if (!_loaded)
+            {
+                _wallpaper = LoadWallpaper();
+                _loaded = true;
+            }
+            if (_wallpaper is null)
+            {
+                using var fallback = new SolidBrush(Color.FromArgb(16, 18, 28));
+                graphics.FillRectangle(fallback, target);
+                return;
+            }
 
-        var scale = Math.Max(screenBounds.Width / (double)Wallpaper.Width, screenBounds.Height / (double)Wallpaper.Height);
-        var scaledWidth = Wallpaper.Width * scale;
-        var scaledHeight = Wallpaper.Height * scale;
-        var cropX = (scaledWidth - screenBounds.Width) / 2d;
-        var cropY = (scaledHeight - screenBounds.Height) / 2d;
-        var relativeTop = absoluteTop - screenBounds.Top;
-        var source = new RectangleF(
-            (float)(cropX / scale),
-            (float)((cropY + relativeTop) / scale),
-            (float)(target.Width / scale),
-            (float)(target.Height / scale));
-        graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
-        graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
-        graphics.DrawImage(Wallpaper, target, source, GraphicsUnit.Pixel);
+            var scale = Math.Max(screenBounds.Width / (double)_wallpaper.Width, screenBounds.Height / (double)_wallpaper.Height);
+            var scaledWidth = _wallpaper.Width * scale;
+            var scaledHeight = _wallpaper.Height * scale;
+            var cropX = (scaledWidth - screenBounds.Width) / 2d;
+            var cropY = (scaledHeight - screenBounds.Height) / 2d;
+            var relativeTop = absoluteTop - screenBounds.Top;
+            var source = new RectangleF(
+                (float)(cropX / scale),
+                (float)((cropY + relativeTop) / scale),
+                (float)(target.Width / scale),
+                (float)(target.Height / scale));
+            graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            graphics.DrawImage(_wallpaper, target, source, GraphicsUnit.Pixel);
+        }
     }
 
     private static Image? LoadWallpaper()
@@ -2820,8 +2888,14 @@ internal sealed class ContextMenuOutsideClickMonitor : IDisposable
         _dispatcher = dispatcher;
         _menu = menu;
         _callback = OnMouseEvent;
-        _hook = NativeMethods.InstallLowLevelMouseHook(_callback);
+        _menu.Opened += OnMenuOpened;
         _menu.Disposed += OnMenuDisposed;
+    }
+
+    private void OnMenuOpened(object? sender, EventArgs args)
+    {
+        if (!_disposed && _hook == IntPtr.Zero)
+            _hook = NativeMethods.InstallLowLevelMouseHook(_callback);
     }
 
     internal static bool IsOutside(Rectangle menuBounds, Point point) =>
@@ -2869,6 +2943,7 @@ internal sealed class ContextMenuOutsideClickMonitor : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _menu.Opened -= OnMenuOpened;
         _menu.Disposed -= OnMenuDisposed;
         var hook = Interlocked.Exchange(ref _hook, IntPtr.Zero);
         if (hook != IntPtr.Zero) NativeMethods.UnhookWindowsHookEx(hook);
@@ -3056,50 +3131,127 @@ internal sealed class DockItem : IDisposable
 {
     private readonly PinnedApp? _pinnedApp;
     private RunningApp? _runningApp;
-    private readonly Image? _icon;
+    private Image? _icon;
+    private readonly object _iconGate = new();
+    private readonly Func<Image?>? _loadIcon;
+    private readonly string? _iconKey;
+    private IDisposable? _iconRequest;
+    private Image? _pendingIcon;
+    private bool _disposed;
+    private bool _activationBusy;
+    private readonly CancellationTokenSource _activationLifetime = new();
+    internal event Action<string>? ActivationFailed;
     private readonly DockHoverAnimation _hoverAnimation = new();
     private float _visualScale = 1F;
     private bool _running;
+    private Font? _fallbackFont;
+    private float _fallbackFontSizePx;
 
     public DockItem(PinnedApp app, int iconSize)
+        : this(app, (Image?)null)
+    {
+        _iconKey = $"pin|{app.Name}|{app.AppId}|{app.ExecutablePath}|{app.Shortcut}|{iconSize * 3}";
+        _loadIcon = () => DockIconErrors.TryLoad(() => app.LoadIcon(iconSize * 3), app.Name);
+    }
+
+    internal DockItem(PinnedApp app, Image? icon)
     {
         _pinnedApp = app;
-        _icon = DockIconErrors.TryLoad(() => app.LoadIcon(iconSize * 3), app.Name);
+        _icon = icon;
     }
 
     public DockItem(RunningAppSnapshot app, int iconSize)
     {
         _runningApp = new RunningApp(app);
-        _icon = DockIconErrors.TryLoad(() => _runningApp.LoadIcon(iconSize * 3), app.Name);
+        var iconApp = new RunningApp(app);
+        _iconKey = $"running|{app.Key}|{app.ExecutablePath}|{app.AppUserModelId}|{iconSize * 3}";
+        _loadIcon = () => DockIconErrors.TryLoad(() => iconApp.LoadIcon(iconSize * 3), app.Name);
         _running = true;
+    }
+
+    internal void RequestArtwork(Control owner, DockIconLoader? loader = null)
+    {
+        lock (_iconGate)
+        {
+            if (_disposed || _icon is not null || _iconRequest is not null ||
+                _loadIcon is null || _iconKey is null || !owner.IsHandleCreated) return;
+            _iconRequest = (loader ?? DockIconLoader.Shared).Request(_iconKey, _loadIcon, image =>
+            {
+                lock (_iconGate)
+                {
+                    if (_disposed) { image?.Dispose(); return; }
+                    _pendingIcon?.Dispose();
+                    _pendingIcon = image;
+                    try
+                    {
+                        owner.BeginInvoke(new Action(() =>
+                        {
+                            lock (_iconGate)
+                            {
+                                if (_disposed) return;
+                                _icon?.Dispose();
+                                _icon = _pendingIcon;
+                                _pendingIcon = null;
+                                _iconRequest?.Dispose();
+                                _iconRequest = null;
+                            }
+                            owner.Invalidate(Bounds);
+                        }));
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        _pendingIcon?.Dispose();
+                        _pendingIcon = null;
+                        _iconRequest?.Dispose();
+                        _iconRequest = null;
+                    }
+                }
+            });
+        }
     }
 
     public string Name => _pinnedApp?.Name ?? _runningApp?.Name ?? string.Empty;
     public Rectangle Bounds { get; private set; }
     public bool IsRunning => _running;
     public bool IsPinned => _pinnedApp is not null;
+    internal PinnedApp? PinnedDefinition => _pinnedApp;
+    internal bool IsRunningAiApp => _runningApp is { } app &&
+        DockAiApps.Matches(app.ProcessName, app.ExecutablePath, app.AppUserModelId);
+    internal bool MatchesAnyPin(IReadOnlyList<PinnedApp> pins) =>
+        _runningApp is { } app && RunningAppSnapshot.IsPinnedProcess(
+            pins, new ProcessIdentity(app.ProcessName, app.ExecutablePath, app.AppUserModelId));
     public bool CanPin => _runningApp is { CanPin: true };
     public bool CanClose => _pinnedApp?.HasClosableWindows() ?? _runningApp?.HasClosableWindows() ?? false;
+    internal AppQuitTarget? QuitTarget => _pinnedApp is { } pin
+        ? new AppQuitTarget(pin.Name, pin.ProcessNames, pin.ExpectedExecutablePath,
+            pin.AppId?.Contains('!') == true ? pin.AppId : null)
+        : _runningApp is { } app
+            ? new AppQuitTarget(app.Name, [app.ProcessName], app.ExecutablePath, app.AppUserModelId)
+            : null;
     public float HoverProgress => _hoverAnimation.Progress;
     public bool IsHoverSettled => _hoverAnimation.IsSettled;
 
     public IReadOnlyList<DockWindowTarget> OpenWindows()
     {
-        var handles = _pinnedApp is not null
-            ? _pinnedApp.ClosableWindows()
-            : _runningApp?.WindowHandles() ?? [];
-        return handles
-            .Where(NativeMethods.IsWindow)
-            .Distinct()
+        var windows = _pinnedApp is not null
+            ? _pinnedApp.OpenWindowDescriptors()
+            : _runningApp?.WindowDescriptors() ?? [];
+        return windows
+            .Where(MacMakeover.Shell.AppWindowActivation.IsCurrent)
+            .DistinctBy(window => window.Handle)
             .Select(window => new DockWindowTarget(
                 window,
-                WindowTitleOrFallback(window),
-                NativeMethods.IsIconic(window)))
+                WindowTitleOrFallback(window.Handle),
+                NativeMethods.IsIconic(window.Handle)))
             .ToArray();
     }
 
-    public bool ActivateWindow(IntPtr window) =>
-        PinnedApp.TryActivateWindows([window]);
+    public async Task<bool> ActivateWindowAsync(MacMakeover.Shell.AppWindow window)
+    {
+        var result = await MacMakeover.Shell.AppWindowActivation.ActivateWindowsAsync([window], Name, _activationLifetime.Token);
+        if (!result.Succeeded && !_disposed) ActivationFailed?.Invoke($"Could not bring {Name} forward. Try Alt+Tab.");
+        return result.Succeeded;
+    }
 
     private string WindowTitleOrFallback(IntPtr window)
     {
@@ -3135,10 +3287,24 @@ internal sealed class DockItem : IDisposable
 
     public void SnapHoverTarget(bool hovered) => _hoverAnimation.Snap(hovered);
 
-    public void ActivateOrLaunch()
+    public async void ActivateOrLaunch()
     {
-        if (_pinnedApp is not null) _pinnedApp.ActivateOrLaunch();
-        else _runningApp?.Activate();
+        if (_disposed || _activationBusy) return;
+        _activationBusy = true;
+        try
+        {
+            var result = _pinnedApp is not null
+                ? await _pinnedApp.ActivateOrLaunchAsync(_activationLifetime.Token)
+                : _runningApp is not null ? await _runningApp.ActivateAsync(_activationLifetime.Token) : null;
+            if (result is { Succeeded: false } && !_disposed)
+                ActivationFailed?.Invoke($"Could not bring {Name} forward. Try Alt+Tab.");
+        }
+        catch (Exception exception)
+        {
+            Debug.WriteLine($"Dock activation failed: {exception}");
+            if (!_disposed) ActivationFailed?.Invoke($"Could not open {Name}. Try the Windows tray.");
+        }
+        finally { _activationBusy = false; }
     }
 
     public bool Close()
@@ -3175,8 +3341,8 @@ internal sealed class DockItem : IDisposable
             var y = Bounds.Top + (Bounds.Height - size) / 2 - (int)Math.Round((2 + 2 * hoverProgress) * scale);
             using var tile = new SolidBrush(Color.FromArgb(255, 57, 66, 78));
             graphics.FillEllipse(tile, x, y, size, size);
-            using var font = new Font("Segoe UI Semibold", 9.5f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
-            TextRenderer.DrawText(graphics, string.Concat(Name.Where(char.IsLetter).Take(2)).ToUpperInvariant(), font, new Rectangle(x, y, size, size), Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            var fallbackFont = GetFallbackFont(scale);
+            TextRenderer.DrawText(graphics, string.Concat(Name.Where(char.IsLetter).Take(2)).ToUpperInvariant(), fallbackFont, new Rectangle(x, y, size, size), Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         }
         if (_running)
         {
@@ -3191,13 +3357,45 @@ internal sealed class DockItem : IDisposable
         }
     }
 
-    public void Dispose() => _icon?.Dispose();
+    private Font GetFallbackFont(float scale)
+    {
+        var pixelSize = Math.Max(6F, 9.5F * scale);
+        if (_fallbackFont is null || Math.Abs(_fallbackFontSizePx - pixelSize) > 0.05F)
+        {
+            _fallbackFont?.Dispose();
+            _fallbackFont = new Font("Segoe UI Semibold", pixelSize, FontStyle.Bold, GraphicsUnit.Pixel);
+            _fallbackFontSizePx = pixelSize;
+        }
+        return _fallbackFont;
+    }
+
+    public void Dispose()
+    {
+        lock (_iconGate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _activationLifetime.Cancel();
+            _iconRequest?.Dispose();
+            _iconRequest = null;
+            _pendingIcon?.Dispose();
+            _pendingIcon = null;
+            _icon?.Dispose();
+            _icon = null;
+            _fallbackFont?.Dispose();
+            _fallbackFont = null;
+            ActivationFailed = null;
+        }
+    }
 }
 
 internal sealed record DockWindowTarget(
-    IntPtr Handle,
+    MacMakeover.Shell.AppWindow Window,
     string Title,
-    bool IsMinimized);
+    bool IsMinimized)
+{
+    internal IntPtr Handle => Window.Handle;
+}
 
 internal sealed record ProcessIdentity(
     string ProcessName,
@@ -3224,6 +3422,8 @@ internal static class ProcessIdentityReader
 
     public static string? TryGetExecutablePath(Process process)
     {
+        var path = ProcessExecutablePath.TryRead(process);
+        if (!string.IsNullOrWhiteSpace(path)) return path;
         try { return process.MainModule?.FileName; }
         catch (System.ComponentModel.Win32Exception) { }
         catch (ArgumentException) { }
@@ -3272,7 +3472,8 @@ internal sealed record RunningAppSnapshot(
     string ProcessName,
     string? ExecutablePath,
     IntPtr[] Windows,
-    string? AppUserModelId = null)
+    string? AppUserModelId = null,
+    MacMakeover.Shell.AppWindow[]? WindowDescriptors = null)
 {
     private static readonly HashSet<string> ExcludedProcesses = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -3332,6 +3533,7 @@ internal sealed record RunningAppSnapshot(
                 groups.Add(key, group);
             }
             group.Windows.Add(window);
+            group.WindowDescriptors.Add(new(window, processId, title, NativeMethods.IsIconic(window)));
             return true;
         }, IntPtr.Zero);
 
@@ -3349,7 +3551,8 @@ internal sealed record RunningAppSnapshot(
                 group.ProcessName,
                 group.ExecutablePath,
                 group.Windows.ToArray(),
-                group.AppUserModelId))
+                group.AppUserModelId,
+                group.WindowDescriptors.ToArray()))
             .ToArray();
     }
 
@@ -3390,6 +3593,63 @@ internal sealed record RunningAppSnapshot(
         return title.ToString().Trim();
     }
 
+    private static readonly object VersionCacheGate = new();
+    private static readonly Dictionary<string, (string Identity, string? Name)> VersionNameCache =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private static string? TryReadExecutableDisplayName(string executablePath)
+    {
+        string identity;
+        try
+        {
+            var info = new FileInfo(executablePath);
+            if (!info.Exists) return null;
+            identity = $"{info.Length}|{info.LastWriteTimeUtc.Ticks}";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
+        {
+            return null;
+        }
+
+        lock (VersionCacheGate)
+        {
+            if (VersionNameCache.TryGetValue(executablePath, out var cached) &&
+                cached.Identity == identity)
+            {
+                return cached.Name;
+            }
+        }
+
+        string? resolved = null;
+        try
+        {
+            var version = FileVersionInfo.GetVersionInfo(executablePath);
+            if (!string.IsNullOrWhiteSpace(version.FileDescription))
+            {
+                var description = version.FileDescription.Trim();
+                resolved = description.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                    ? Path.GetFileNameWithoutExtension(description)
+                    : description;
+            }
+            else if (!string.IsNullOrWhiteSpace(version.ProductName))
+            {
+                resolved = version.ProductName.Trim();
+            }
+        }
+        catch (FileNotFoundException) { }
+        catch (System.ComponentModel.Win32Exception) { }
+
+        lock (VersionCacheGate)
+        {
+            if (VersionNameCache.Count >= 128 && !VersionNameCache.ContainsKey(executablePath))
+            {
+                VersionNameCache.Clear();
+            }
+            VersionNameCache[executablePath] = (identity, resolved);
+        }
+        return resolved;
+    }
+
     private static string DisplayName(string processName, string? executablePath, string title)
     {
         var knownName = processName.ToLowerInvariant() switch
@@ -3406,19 +3666,8 @@ internal sealed record RunningAppSnapshot(
 
         if (!string.IsNullOrWhiteSpace(executablePath))
         {
-            try
-            {
-                var version = FileVersionInfo.GetVersionInfo(executablePath);
-                if (!string.IsNullOrWhiteSpace(version.FileDescription))
-                {
-                    var description = version.FileDescription.Trim();
-                    return description.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
-                        ? Path.GetFileNameWithoutExtension(description)
-                        : description;
-                }
-                if (!string.IsNullOrWhiteSpace(version.ProductName)) return version.ProductName.Trim();
-            }
-            catch (FileNotFoundException) { }
+            var versionName = TryReadExecutableDisplayName(executablePath);
+            if (!string.IsNullOrWhiteSpace(versionName)) return versionName;
         }
         return string.IsNullOrWhiteSpace(title) ? processName : title;
     }
@@ -3436,6 +3685,7 @@ internal sealed record RunningAppSnapshot(
         public string? ExecutablePath { get; } = executablePath;
         public string? AppUserModelId { get; } = appUserModelId;
         public List<IntPtr> Windows { get; } = [];
+        public List<MacMakeover.Shell.AppWindow> WindowDescriptors { get; } = [];
     }
 }
 
@@ -3444,6 +3694,7 @@ internal sealed class RunningApp
     private const int IconMessageTimeoutMilliseconds = 100;
     private const int IconLookupBudgetMilliseconds = 250;
     private IntPtr[] _windows;
+    private MacMakeover.Shell.AppWindow[] _windowDescriptors;
 
     public RunningApp(RunningAppSnapshot snapshot)
     {
@@ -3452,6 +3703,7 @@ internal sealed class RunningApp
         ExecutablePath = snapshot.ExecutablePath;
         AppUserModelId = snapshot.AppUserModelId;
         _windows = snapshot.Windows;
+        _windowDescriptors = CaptureDescriptors(snapshot);
     }
 
     public string Name { get; private set; }
@@ -3467,6 +3719,13 @@ internal sealed class RunningApp
     internal IntPtr[] WindowHandles() =>
         _windows.Where(NativeMethods.IsWindow).ToArray();
 
+    internal MacMakeover.Shell.AppWindow[] WindowDescriptors() =>
+        _windowDescriptors.Where(MacMakeover.Shell.AppWindowActivation.IsCurrent).ToArray();
+
+    private static MacMakeover.Shell.AppWindow[] CaptureDescriptors(RunningAppSnapshot snapshot) =>
+        snapshot.WindowDescriptors ?? snapshot.Windows.Select(MacMakeover.Shell.NativeAppWindowBackend.CaptureWindow)
+            .Where(window => window is not null).Select(window => window!).ToArray();
+
     public bool Update(RunningAppSnapshot snapshot)
     {
         var changed = !string.Equals(Name, snapshot.Name, StringComparison.Ordinal) ||
@@ -3475,17 +3734,17 @@ internal sealed class RunningApp
         Name = snapshot.Name;
         AppUserModelId = snapshot.AppUserModelId;
         _windows = snapshot.Windows;
+        _windowDescriptors = CaptureDescriptors(snapshot);
         return changed;
     }
 
-    public void Activate()
-    {
-        foreach (var window in _windows.Where(NativeMethods.IsWindow))
-        {
-            if (NativeMethods.IsIconic(window)) NativeMethods.ShowWindow(window, NativeMethods.SwRestore);
-            if (NativeMethods.SetForegroundWindow(window)) return;
-        }
-    }
+    public Task<MacMakeover.Shell.ActivationResult> ActivateAsync(CancellationToken cancellationToken = default) =>
+        // Snapshot handles keep legacy ApplicationFrameHost items separate even when their
+        // snapshot lacks a package identity. Every handle is revalidated before activation.
+        ProcessName.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(AppUserModelId)
+            ? MacMakeover.Shell.AppWindowActivation.ActivateWindowsAsync(_windowDescriptors, Name, cancellationToken)
+            : MacMakeover.Shell.AppWindowActivation.ActivateAsync(new(Name, [ProcessName], ExecutablePath, AppUserModelId,
+                ProcessName.Equals("explorer", StringComparison.OrdinalIgnoreCase)), cancellationToken: cancellationToken);
 
     public bool Close()
     {
@@ -3625,6 +3884,40 @@ internal static class DockPinStore
         }
     }
 
+    private static bool TryLoadForMutation(out DockPinState state)
+    {
+        var path = StatePath;
+        if (!File.Exists(path))
+        {
+            state = new DockPinState();
+            return true;
+        }
+        try
+        {
+            state = JsonSerializer.Deserialize<DockPinState>(File.ReadAllText(path), JsonOptions)
+                    ?? new DockPinState();
+            return true;
+        }
+        catch (JsonException)
+        {
+            try
+            {
+                var backupPath = $"{path}.corrupt.{DateTime.UtcNow:yyyyMMddHHmmss}";
+                File.Move(path, backupPath, overwrite: true);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            state = new DockPinState();
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            System.Diagnostics.Debug.WriteLine("Aborted Dock pin mutation because existing state could not be read: " + ex.Message);
+            state = new DockPinState();
+            return false;
+        }
+    }
+
     public static void Pin(RunningApp app)
     {
         if (!app.CanPin ||
@@ -3632,7 +3925,7 @@ internal static class DockPinStore
             string.IsNullOrWhiteSpace(app.AppUserModelId)) return;
         lock (Sync)
         {
-            var state = Load();
+            if (!TryLoadForMutation(out var state)) return;
             state.Removed.RemoveAll(name => name.Equals(app.Name, StringComparison.OrdinalIgnoreCase));
             state.Added.RemoveAll(pin =>
                 pin.Name.Equals(app.Name, StringComparison.OrdinalIgnoreCase) ||
@@ -3650,7 +3943,7 @@ internal static class DockPinStore
     {
         lock (Sync)
         {
-            var state = Load();
+            if (!TryLoadForMutation(out var state)) return;
             state.Added.RemoveAll(pin => pin.Name.Equals(app.Name, StringComparison.OrdinalIgnoreCase));
             if (!state.Removed.Contains(app.Name, StringComparer.OrdinalIgnoreCase))
             {
@@ -3665,12 +3958,52 @@ internal static class DockPinStore
     {
         lock (Sync)
         {
-            var state = Load();
+            if (!TryLoadForMutation(out var state)) return;
             state.Order.Clear();
             state.Order.AddRange(orderedNames);
             Save(state);
         }
         Changed?.Invoke();
+    }
+
+    internal static bool CorruptionSafetySelfTest()
+    {
+        var previousEnv = Environment.GetEnvironmentVariable("MACMAKEOVER_DOCK_PIN_STATE");
+        var root = Path.Combine(Path.GetTempPath(), "MacMakeover.DockPins." + Guid.NewGuid().ToString("N"));
+        var testPath = Path.Combine(root, "dock-pins.json");
+        try
+        {
+            Directory.CreateDirectory(root);
+            Environment.SetEnvironmentVariable("MACMAKEOVER_DOCK_PIN_STATE", testPath);
+
+            // 1. Corrupt JSON is quarantined to *.corrupt.* rather than silently destroyed.
+            const string corruptJson = "{not-valid-json";
+            File.WriteAllText(testPath, corruptJson);
+            Reorder(["Cursor", "Explorer"]);
+            var corruptBackups = Directory.GetFiles(root, "dock-pins.json.corrupt.*");
+            if (corruptBackups.Length != 1 || File.ReadAllText(corruptBackups[0]) != corruptJson) return false;
+
+            // 2. Unreadable locked pin file aborts mutation and preserves existing valid JSON.
+            var existing = Load();
+            if (!existing.Order.SequenceEqual(["Cursor", "Explorer"])) return false;
+            var snapshotBeforeLock = File.ReadAllText(testPath);
+            using (var exclusive = new FileStream(testPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Reorder(["ShouldNotOverwrite"]);
+            }
+            return File.ReadAllText(testPath) == snapshotBeforeLock;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("MACMAKEOVER_DOCK_PIN_STATE", previousEnv);
+            try { Directory.Delete(root, recursive: true); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 
     private static void Save(DockPinState state)
@@ -3852,6 +4185,15 @@ internal sealed class PinnedApp
 
     public bool IsRunning(IReadOnlySet<string> processes) => ProcessNames.Any(processes.Contains);
 
+    internal bool HasSameIdentity(PinnedApp other) =>
+        string.Equals(Name, other.Name, StringComparison.Ordinal) &&
+        string.Equals(AppId, other.AppId, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(Shortcut, other.Shortcut, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(ExecutablePath, other.ExecutablePath, StringComparison.OrdinalIgnoreCase) &&
+        IsUserPin == other.IsUserPin &&
+        ProcessNames.SequenceEqual(other.ProcessNames, StringComparer.OrdinalIgnoreCase) &&
+        Patterns.SequenceEqual(other.Patterns, StringComparer.OrdinalIgnoreCase);
+
     public bool IsRunning(IReadOnlyList<ProcessIdentity> processes) =>
         processes.Any(MatchesProcess);
 
@@ -3893,43 +4235,22 @@ internal sealed class PinnedApp
     internal static string FileExplorerExecutablePath =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
 
-    public void ActivateOrLaunch()
-    {
-        if (IsFileExplorer)
-        {
-            // explorer.exe's MainWindowHandle is the shell desktop (empty title), not a folder.
-            // Only activate visible taskbar CabinetWClass/ExploreWClass windows.
-            if (TryActivateWindows(ClosableWindows())) return;
-            var launch = CreateLaunchStartInfo();
-            if (launch is not null) TryStart(launch);
-            return;
-        }
+    internal MacMakeover.Shell.AppWindowTarget ActivationTarget => new(Name, ProcessNames,
+        IsFileExplorer ? FileExplorerExecutablePath : ExpectedExecutablePath,
+        IsPackagedAppId ? AppId : null, IsFileExplorer);
 
-        foreach (var processName in ProcessNames)
+    public async Task<MacMakeover.Shell.ActivationResult> ActivateOrLaunchAsync(CancellationToken cancellationToken = default)
+    {
+        // A first click can precede icon loading and shortcut resolution; keep that shell
+        // metadata lookup off the input thread too.
+        MacMakeover.Shell.AppWindowTarget target;
+        try { target = await Task.Run(() => ActivationTarget, cancellationToken); }
+        catch (OperationCanceledException) { return new(MacMakeover.Shell.ActivationOutcome.Cancelled, IntPtr.Zero, 0); }
+        return await MacMakeover.Shell.AppWindowActivation.ActivateAsync(target, () =>
         {
-            foreach (var process in Process.GetProcessesByName(processName))
-            {
-                using (process)
-                {
-                    try
-                    {
-                        var identity = ProcessIdentityReader.TryRead(process) ?? new ProcessIdentity(processName, null);
-                        if (!MatchesProcess(identity)) continue;
-                        var window = process.MainWindowHandle;
-                        if (window == IntPtr.Zero || !NativeMethods.IsWindow(window)) continue;
-                        if (NativeMethods.IsIconic(window))
-                        {
-                            NativeMethods.ShowWindow(window, NativeMethods.SwRestore);
-                            if (!NativeMethods.IsWindow(window)) continue;
-                        }
-                        if (NativeMethods.SetForegroundWindow(window)) return;
-                    }
-                    catch (InvalidOperationException) { }
-                }
-            }
-        }
-        var startInfo = CreateLaunchStartInfo();
-        if (startInfo is not null) TryStart(startInfo);
+            var startInfo = CreateLaunchStartInfo();
+            return startInfo is not null && TryStart(startInfo);
+        }, cancellationToken);
     }
 
     /// <summary>
@@ -3955,7 +4276,8 @@ internal sealed class PinnedApp
         try
         {
             using var process = Process.Start(startInfo);
-            return process is not null;
+            // ShellExecute may accept a launch by handing off to an existing process.
+            return true;
         }
         catch (System.ComponentModel.Win32Exception exception)
         {
@@ -3977,27 +4299,11 @@ internal sealed class PinnedApp
     }
 
     /// <summary>
-    /// Restore + foreground each candidate. Skips handles that disappear mid-loop so a race
-    /// cannot abort activation; returns true only after a successful SetForegroundWindow.
+    /// Restore + verify foreground ownership using the same activation path as ordinary clicks.
     /// </summary>
-    internal static bool TryActivateWindows(IEnumerable<IntPtr> windows)
-    {
-        foreach (var window in windows)
-        {
-            try
-            {
-                if (window == IntPtr.Zero || !NativeMethods.IsWindow(window)) continue;
-                if (NativeMethods.IsIconic(window))
-                {
-                    NativeMethods.ShowWindow(window, NativeMethods.SwRestore);
-                    if (!NativeMethods.IsWindow(window)) continue;
-                }
-                if (NativeMethods.SetForegroundWindow(window)) return true;
-            }
-            catch (InvalidOperationException) { }
-        }
-        return false;
-    }
+    internal static Task<MacMakeover.Shell.ActivationResult> ActivateWindowsAsync(IEnumerable<IntPtr> windows,
+        string name, CancellationToken cancellationToken = default) =>
+        MacMakeover.Shell.AppWindowActivation.ActivateWindowsAsync(windows, name, cancellationToken);
 
     public bool Close()
     {
@@ -4022,47 +4328,11 @@ internal sealed class PinnedApp
     /// </summary>
     internal IntPtr[] ClosableWindows()
     {
-        var processIds = new HashSet<uint>();
-        var currentSessionId = Process.GetCurrentProcess().SessionId;
-        foreach (var processName in ProcessNames)
-        {
-            foreach (var process in Process.GetProcessesByName(processName))
-            {
-                using (process)
-                {
-                    try
-                    {
-                        var identity = ProcessIdentityReader.TryRead(process) ?? new ProcessIdentity(processName, null);
-                        if (!MatchesProcess(identity)) continue;
-                        if (process.SessionId == currentSessionId) processIds.Add((uint)process.Id);
-                    }
-                    catch (InvalidOperationException) { }
-                }
-            }
-        }
-        if (processIds.Count == 0) return [];
-
-        var windows = new List<IntPtr>();
-        NativeMethods.EnumWindows((window, _) =>
-        {
-            try
-            {
-                NativeMethods.GetWindowThreadProcessId(window, out var processId);
-                if (!processIds.Contains(processId) || !NativeMethods.IsWindow(window)) return true;
-                if (IsFileExplorer)
-                {
-                    if (IsExplorerFolderWindow(window)) windows.Add(window);
-                }
-                else if (RunningAppSnapshot.IsTaskbarWindow(window))
-                {
-                    windows.Add(window);
-                }
-            }
-            catch (InvalidOperationException) { }
-            return true;
-        }, IntPtr.Zero);
-        return windows.ToArray();
+        return OpenWindowDescriptors().Select(window => window.Handle).ToArray();
     }
+
+    internal IReadOnlyList<MacMakeover.Shell.AppWindow> OpenWindowDescriptors() =>
+        MacMakeover.Shell.AppWindowActivation.FindWindows(ActivationTarget);
 
     public Image? LoadIcon(int size)
     {

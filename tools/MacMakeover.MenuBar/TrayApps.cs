@@ -1,6 +1,7 @@
 using Microsoft.Win32;
 using System.Diagnostics;
 using System.Security.Cryptography;
+using MacMakeover.Shell;
 
 namespace MacMakeover.MenuBar;
 
@@ -38,9 +39,24 @@ internal static class TrayAppProvider
 
             var liveApps = SelectLive(registrations, runningPaths);
             return _capture = liveApps
-                .Select(app => app with { IconSourceIdentity = TrayIconCache.GetIconSourceIdentity(app) })
+                .Select(EnrichLiveSnapshot)
                 .ToArray();
         }
+    }
+
+    private static TrayAppSnapshot EnrichLiveSnapshot(TrayAppSnapshot app)
+    {
+        var snapshotIdentity = string.Empty;
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey($@"{NotifyIconRegistryPath}\{app.Key}");
+            snapshotIdentity = TrayIconCache.GetIconSnapshotIdentity(key?.GetValue("IconSnapshot") as byte[]);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+        }
+        var updated = app with { IconSnapshotIdentity = snapshotIdentity };
+        return updated with { IconSourceIdentity = TrayIconCache.GetIconSourceIdentity(updated) };
     }
 
     /// <summary>
@@ -80,7 +96,7 @@ internal static class TrayAppProvider
                 try
                 {
                     if (!candidateProcessNames.Contains(process.ProcessName)) continue;
-                    var livePath = process.MainModule?.FileName;
+                    var livePath = ProcessExecutablePath.TryRead(process);
                     if (string.IsNullOrWhiteSpace(livePath)) continue;
 
                     var normalizedPath = NormalizeExecutablePath(livePath);
@@ -178,7 +194,6 @@ internal static class TrayAppProvider
                         var processName = Path.GetFileNameWithoutExtension(executablePath);
                         if (string.IsNullOrWhiteSpace(processName) || IsShellOwned(processName)) continue;
                         var promoted = key?.GetValue("IsPromoted", 0) is int promotedValue && promotedValue != 0;
-                        var iconSnapshot = key?.GetValue("IconSnapshot") as byte[];
                         var version = string.IsNullOrWhiteSpace(tooltip)
                             ? TryReadVersionInfo(executablePath)
                             : null;
@@ -191,7 +206,7 @@ internal static class TrayAppProvider
                                 version?.FileDescription),
                             executablePath,
                             promoted,
-                            TrayIconCache.GetIconSnapshotIdentity(iconSnapshot),
+                            string.Empty,
                             ParseIconGuid(key?.GetValue("IconGuid"))));
                     }
                     catch (Exception ex) when (ex is ArgumentException or IOException or
@@ -385,7 +400,7 @@ internal sealed class TrayIconCache : IDisposable
         var cachedSourceIdentity = string.Empty;
         if (_images.TryGetValue(app.Key, out var cached))
         {
-            cached.LastUse = ++_useSequence;
+            cached.LastUse = Interlocked.Increment(ref _useSequence);
             image = cached.Image;
             cachedSourceIdentity = cached.SourceIdentity;
         }
@@ -573,7 +588,7 @@ internal sealed class TrayIconCache : IDisposable
                 _failedAttempts[request.App.Key] = new FailedAttempt(
                     request.SourceIdentity,
                     _utcNow() + _failureRetryDelay,
-                    ++_useSequence);
+                    Interlocked.Increment(ref _useSequence));
                 TrimFailedAttempts();
             }
             StartQueuedLoadsLocked();
@@ -605,7 +620,7 @@ internal sealed class TrayIconCache : IDisposable
                 _failedAttempts[request.App.Key] = new FailedAttempt(
                     request.SourceIdentity,
                     _utcNow() + _failureRetryDelay,
-                    ++_useSequence);
+                    Interlocked.Increment(ref _useSequence));
                 TrimFailedAttempts();
             }
             else if (accepted)
@@ -622,7 +637,7 @@ internal sealed class TrayIconCache : IDisposable
         }
         if (image is null) return; // A failed refresh keeps the last good image.
         if (_images.TryGetValue(request.App.Key, out var previous)) previous.Image.Dispose();
-        _images[request.App.Key] = new CacheEntry(image, request.SourceIdentity, ++_useSequence);
+        _images[request.App.Key] = new CacheEntry(image, request.SourceIdentity, Interlocked.Increment(ref _useSequence));
         TrimImageCache();
         try { IconUpdated?.Invoke(request.App.Key); }
         catch (Exception exception) { AppLog.Write("Tray icon update callback failed: " + exception.Message); }
@@ -794,6 +809,43 @@ internal sealed class TrayIconCache : IDisposable
 
 internal static class TrayAppLauncher
 {
+    internal enum OpenOutcome { MenuOpened, WindowActivated, NativeTrayOpened, Failed }
+    internal sealed record OpenResult(OpenOutcome Outcome, string? Error = null)
+    {
+        internal bool Succeeded => Outcome != OpenOutcome.Failed;
+    }
+
+    internal static bool PrefersNativeMenu(TrayAppSnapshot app) =>
+        NativeMethods.IsKnownWalkTrayClient(app.ExecutablePath) ||
+        Path.GetFileName(app.ExecutablePath).Equals("AwakeAndAvailable.exe", StringComparison.OrdinalIgnoreCase);
+
+    internal static async Task<OpenResult> OpenAsync(
+        TrayAppSnapshot app,
+        Point screenPoint,
+        Func<Task<bool>> exposeNativeTray,
+        CancellationToken cancellationToken = default,
+        Func<TrayAppSnapshot, Point, bool>? showMenu = null,
+        Func<TrayAppSnapshot, Task<ActivationResult>>? activate = null)
+    {
+        // Tray-only apps have no main window to activate. Relaunching their
+        // executable looks like a broken click and may spawn a redundant process.
+        // Do not silently fall back to that when a native-menu request fails.
+        if (PrefersNativeMenu(app))
+        {
+            if (await Task.Run(() => (showMenu ?? TryShowContextMenu)(app, screenPoint), cancellationToken))
+                return new(OpenOutcome.MenuOpened);
+            return new(OpenOutcome.Failed, $"{app.Name}'s menu is unavailable. Use Windows tray to access it.");
+        }
+        var result = await (activate is null ? ActivateAsync(app, cancellationToken) : activate(app));
+        cancellationToken.ThrowIfCancellationRequested();
+        if (result.Outcome == ActivationOutcome.Activated) return new(OpenOutcome.WindowActivated);
+        if (result.Outcome is ActivationOutcome.NoWindow or ActivationOutcome.WindowGone)
+            return await exposeNativeTray()
+                ? new(OpenOutcome.NativeTrayOpened)
+                : new(OpenOutcome.Failed, "Windows tray could not be opened. Please try again.");
+        return new(OpenOutcome.Failed, $"Could not bring {app.Name} forward ({result.Outcome}). Try Alt+Tab or Windows tray.");
+    }
+
     internal enum ContextMenuDispatch
     {
         NativeIcon,
@@ -830,7 +882,7 @@ internal static class TrayAppLauncher
             case ContextMenuDispatch.ExistingAwakeMenu:
                 // Awake & Available exposes its real ContextMenuStrip through its
                 // existing single-instance signal when launched a second time.
-                Activate(app);
+                Process.Start(new ProcessStartInfo(app.ExecutablePath) { UseShellExecute = true });
                 return true;
             default:
                 AppLog.Write($"Native tray context menu unavailable for {app.Name} ({app.Key}); no IconGuid");
@@ -838,27 +890,7 @@ internal static class TrayAppLauncher
         }
     }
 
-    public static void Activate(TrayAppSnapshot app)
-    {
-        var processName = Path.GetFileNameWithoutExtension(app.ExecutablePath);
-        foreach (var process in Process.GetProcessesByName(processName))
-        {
-            using (process)
-            {
-                try
-                {
-                    if (!string.Equals(process.MainModule?.FileName, app.ExecutablePath, StringComparison.OrdinalIgnoreCase)) continue;
-                }
-                catch (System.ComponentModel.Win32Exception) { continue; }
-                catch (InvalidOperationException) { continue; }
-                if (process.MainWindowHandle == IntPtr.Zero) continue;
-                if (NativeMethods.IsIconic(process.MainWindowHandle))
-                {
-                    NativeMethods.ShowWindow(process.MainWindowHandle, NativeMethods.SwRestore);
-                }
-                if (NativeMethods.SetForegroundWindow(process.MainWindowHandle)) return;
-            }
-        }
-        Process.Start(new ProcessStartInfo(app.ExecutablePath) { UseShellExecute = true });
-    }
+    private static Task<ActivationResult> ActivateAsync(TrayAppSnapshot app, CancellationToken cancellationToken) =>
+        AppWindowActivation.ActivateAsync(new AppWindowTarget(app.Name,
+            [Path.GetFileNameWithoutExtension(app.ExecutablePath)], app.ExecutablePath), cancellationToken: cancellationToken);
 }

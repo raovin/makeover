@@ -1,6 +1,7 @@
 using Microsoft.Win32;
 using System.Collections.Concurrent;
 using System.Text.Json;
+using MacMakeover.Shell;
 
 namespace MacMakeover.MenuBar;
 
@@ -23,6 +24,7 @@ internal static class Program
         }
         if (args.Length >= 2 && args[0].Equals("--snapshot-usage", StringComparison.OrdinalIgnoreCase))
         {
+            RollingLog.SuppressForProcess();
             var readers = new IProviderUsageReader[]
             {
                 new CodexUsageReader(), new ClaudeUsageReader(), new GrokUsageReader(), new GeminiUsageReader()
@@ -30,7 +32,7 @@ internal static class Program
             var results = new List<ProviderUsageReadResult>();
             foreach (var reader in readers)
             {
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(AiProviderUsagePolicy.RefreshTimeoutSeconds));
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(reader.ReadTimeoutSeconds));
                 results.Add(reader.ReadAsync(timeout.Token).GetAwaiter().GetResult());
             }
             File.WriteAllText(args[1], JsonSerializer.Serialize(
@@ -41,6 +43,7 @@ internal static class Program
         }
         if (args.Length >= 2 && args[0].Equals("--snapshot-tray", StringComparison.OrdinalIgnoreCase))
         {
+            RollingLog.SuppressForProcess();
             File.WriteAllText(args[1], JsonSerializer.Serialize(
                 TrayAppProvider.Capture(),
                 new JsonSerializerOptions { WriteIndented = true }));
@@ -48,11 +51,13 @@ internal static class Program
         }
         if (args.Length >= 2 && args[0].Equals("--render-qa", StringComparison.OrdinalIgnoreCase))
         {
+            RollingLog.SuppressForProcess();
             Environment.ExitCode = RenderOffscreenQa(args[1]);
             return;
         }
         if (args.Any(arg => arg.Equals("--self-test", StringComparison.OrdinalIgnoreCase)))
         {
+            RollingLog.SuppressForProcess();
             Environment.ExitCode = PowerStateSelfTest() ? 0 : 2;
             return;
         }
@@ -80,6 +85,14 @@ internal static class Program
         var pluggedIn = battery with { BatteryPercent = 94, OnAcPower = true, Charging = false, PowerMode = PowerModeKind.Balanced };
         return SystemStateProvider.ClassifyPowerMode(new Guid("961cc777-2547-4f9d-8174-7d86181b8a7a")) == PowerModeKind.Saver &&
                MenuRouter.SessionPipeNameSelfTest() &&
+               MenuCommandDispatcher.SelfTest() &&
+               RollingLog.SelfTest() &&
+               VolumeStepQueue.SelfTest() &&
+               MenuBarForm.WheelDeltaToVolumeDelta(120) > 0F &&
+               MenuBarForm.WheelDeltaToVolumeDelta(-120) < 0F &&
+               MenuBarForm.WheelDeltaToVolumeDelta(0) == 0F &&
+               SystemStateProvider.ResolvePowerMode(Guid.Empty, true, new Guid("961cc777-2547-4f9d-8174-7d86181b8a7a"), true) == PowerModeKind.Saver &&
+               SystemStateProvider.ResolvePowerMode(new Guid("ded574b5-45a0-4f42-8737-46345c09c238"), true, Guid.Empty, true) == PowerModeKind.Performance &&
                SystemStateProvider.ClassifyPowerMode(Guid.Empty) == PowerModeKind.Balanced &&
                SystemStateProvider.ClassifyPowerMode(new Guid("381b4222-f694-41f0-9685-ff5bb260df2e")) == PowerModeKind.Balanced &&
                SystemStateProvider.ClassifyPowerMode(new Guid("ded574b5-45a0-4f42-8737-46345c09c238")) == PowerModeKind.Performance &&
@@ -100,6 +113,8 @@ internal static class Program
                TrayAppProvider.ExpandExecutablePath("{F38BF404-1D43-42F2-9305-67DE0B28FC23}\\explorer.exe") == Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe") &&
                TrayAppProviderSelfTest() &&
                TrayNativeDispatchSelfTest() &&
+               TrayPrimaryActionSelfTest() &&
+               DockModeControlSelfTest() &&
                TrayIconCacheSelfTest() &&
                TrayLayoutSelfTest() &&
                ManagedDisposeSelfTest() &&
@@ -133,7 +148,9 @@ internal static class Program
                 new QaRenderScenario("highdpi-150-800-11", 800, 1.5F, elevenApps),
                 new QaRenderScenario("highdpi-1280-11", 1280, 2F, elevenApps),
                 new QaRenderScenario("highdpi-200-800-11", 800, 2F, elevenApps),
-                new QaRenderScenario("highdpi-1280-32", 1280, 2F, manyApps)
+                new QaRenderScenario("highdpi-1280-32", 1280, 2F, manyApps),
+                new QaRenderScenario("native-tray-1280-11", 1280, 1F, elevenApps, DockMode.NativeTaskbar),
+                new QaRenderScenario("native-tray-highdpi-800-11", 800, 2F, elevenApps, DockMode.NativeTaskbar)
             };
             var manifest = new List<object>(scenarios.Length);
             foreach (var scenario in scenarios)
@@ -142,7 +159,8 @@ internal static class Program
                 using var bitmap = MenuBarForm.RenderOffscreen(
                     snapshot,
                     scenario.Width,
-                    scenario.VisualScale);
+                    scenario.VisualScale,
+                    scenario.Mode);
                 var outputPath = Path.Combine(outputDirectory, scenario.Name + ".png");
                 bitmap.Save(outputPath, System.Drawing.Imaging.ImageFormat.Png);
                 manifest.Add(new
@@ -150,6 +168,7 @@ internal static class Program
                     scenario.Name,
                     scenario.Width,
                     scenario.VisualScale,
+                    Mode = scenario.Mode.ToString(),
                     TrayCount = scenario.TrayApps.Count,
                     Output = outputPath
                 });
@@ -222,7 +241,8 @@ internal static class Program
         string Name,
         int Width,
         float VisualScale,
-        IReadOnlyList<TrayAppSnapshot> TrayApps);
+        IReadOnlyList<TrayAppSnapshot> TrayApps,
+        DockMode Mode = DockMode.Dock);
 
     private static bool TrayAppProviderSelfTest()
     {
@@ -293,6 +313,106 @@ internal static class Program
         TrayAppLauncher.GetContextMenuDispatch(new TrayAppSnapshot(
             "tailscale-guid", "Tailscale", @"C:\Program Files\Tailscale\tailscale-ipn.exe", false, "", Guid.NewGuid())) ==
             TrayAppLauncher.ContextMenuDispatch.NativeIcon;
+
+    private static bool TrayPrimaryActionSelfTest() =>
+        TrayPrimaryActionSelfTestAsync().GetAwaiter().GetResult();
+
+    private static async Task<bool> TrayPrimaryActionSelfTestAsync()
+    {
+        var tailscale = new TrayAppSnapshot("tailscale", "Tailscale",
+            @"C:\Program Files\Tailscale\tailscale-ipn.exe", false, "", Guid.NewGuid());
+        var awake = new TrayAppSnapshot("awake", "Awake", @"C:\Apps\AwakeAndAvailable.exe", false);
+        var other = new TrayAppSnapshot("other", "Other", @"C:\Apps\other.exe", false, "", Guid.NewGuid());
+        var anchor = new Point(-100, 42);
+        var menuCalls = 0;
+        var activationCalls = 0;
+        var nativeTrayCalls = 0;
+        bool Show(TrayAppSnapshot app, Point point)
+        {
+            menuCalls++;
+            return point == anchor && (app == tailscale || app == awake);
+        }
+        Task<ActivationResult> Activate(TrayAppSnapshot app)
+        {
+            activationCalls++;
+            return Task.FromResult(new ActivationResult(ActivationOutcome.Activated, new IntPtr(42), 12));
+        }
+        Task<bool> ExposeNativeTray() { nativeTrayCalls++; return Task.FromResult(true); }
+        async Task<TrayAppLauncher.OpenResult> Open(TrayAppSnapshot app) =>
+            await TrayAppLauncher.OpenAsync(app, anchor, ExposeNativeTray, showMenu: Show, activate: Activate);
+
+        if ((await Open(tailscale)).Outcome != TrayAppLauncher.OpenOutcome.MenuOpened ||
+            (await Open(awake)).Outcome != TrayAppLauncher.OpenOutcome.MenuOpened ||
+            (await Open(other)).Outcome != TrayAppLauncher.OpenOutcome.WindowActivated ||
+            menuCalls != 2 || activationCalls != 1 || nativeTrayCalls != 0) return false;
+
+        // A stale native contract must report failure without changing mode or activating a window.
+        var stale = tailscale with { IconGuid = null };
+        if (!TrayAppLauncher.PrefersNativeMenu(stale) ||
+            TrayAppLauncher.GetContextMenuDispatch(stale) != TrayAppLauncher.ContextMenuDispatch.Unavailable ||
+            (await TrayAppLauncher.OpenAsync(stale, anchor, ExposeNativeTray,
+                showMenu: (_, _) => false, activate: Activate)).Succeeded ||
+            activationCalls != 1 || nativeTrayCalls != 0) return false;
+
+        foreach (var outcome in new[] { ActivationOutcome.NoWindow, ActivationOutcome.WindowGone })
+        {
+            var result = await TrayAppLauncher.OpenAsync(other, anchor, ExposeNativeTray,
+                activate: _ => Task.FromResult(new ActivationResult(outcome, IntPtr.Zero, 1)));
+            if (result.Outcome != TrayAppLauncher.OpenOutcome.NativeTrayOpened) return false;
+        }
+        if (nativeTrayCalls != 2) return false;
+        foreach (var outcome in new[] { ActivationOutcome.ForegroundDenied, ActivationOutcome.RestoreFailed,
+                     ActivationOutcome.LaunchRequested, ActivationOutcome.DiscoveryFailed })
+        {
+            var result = await TrayAppLauncher.OpenAsync(other, anchor, ExposeNativeTray,
+                activate: _ => Task.FromResult(new ActivationResult(outcome, new IntPtr(42), 2000)));
+            if (result.Succeeded || string.IsNullOrWhiteSpace(result.Error) || nativeTrayCalls != 2) return false;
+        }
+        var failure = await TrayAppLauncher.OpenAsync(other, anchor, () => Task.FromResult(false),
+            activate: _ => Task.FromResult(new ActivationResult(ActivationOutcome.NoWindow, IntPtr.Zero, 1)));
+        if (failure.Succeeded || failure.Error is null) return false;
+
+        // Waiting for an app must leave the caller free to process more input.
+        var completion = new TaskCompletionSource<ActivationResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = TrayAppLauncher.OpenAsync(other, anchor, ExposeNativeTray, activate: _ => completion.Task);
+        if (pending.IsCompleted) return false;
+        completion.SetResult(new ActivationResult(ActivationOutcome.Activated, new IntPtr(42), 20));
+        if ((await pending).Outcome != TrayAppLauncher.OpenOutcome.WindowActivated || nativeTrayCalls != 2) return false;
+        return true;
+    }
+
+    private static bool DockModeControlSelfTest()
+    {
+        var previous = new DockModeStatus(DockMode.Dock, false);
+        var recovered = new DockModeStatus(DockMode.NativeTaskbar, false, "Reservation timed out");
+        var observed = MenuBarForm.ReconcileDockModeStatus(previous, recovered);
+        if (observed.Mode != DockMode.NativeTaskbar || MenuBarForm.DockModeLabel(observed) != "Back to Dock" ||
+            !MenuBarForm.CanRequestDockMode(observed)) return false;
+        var unreachable = new DockModeStatus(DockMode.Dock, false, "Pipe unavailable", IsReachable: false);
+        observed = MenuBarForm.ReconcileDockModeStatus(observed, unreachable);
+        if (observed.Mode != DockMode.NativeTaskbar || MenuBarForm.CanRequestDockMode(observed)) return false;
+        observed = MenuBarForm.ReconcileDockModeStatus(observed, new DockModeStatus(DockMode.Dock, false));
+        if (MenuBarForm.DockModeLabel(observed) != "Windows tray" || !MenuBarForm.CanRequestDockMode(observed)) return false;
+        if (MenuBarForm.DockModeLabel(null) != "Windows tray" ||
+            MenuBarForm.DockModeLabel(new DockModeStatus(DockMode.Dock, false)) != "Windows tray" ||
+            MenuBarForm.DockModeLabel(new DockModeStatus(DockMode.NativeTaskbar, false)) != "Back to Dock") return false;
+        var snapshot = BuildQaSnapshot(BuildQaTrayApps(Environment.ProcessPath ?? string.Empty, 11));
+        foreach (var mode in new[] { DockMode.Dock, DockMode.NativeTaskbar })
+        foreach (var scale in new[] { 1F, 1.5F, 2F })
+        foreach (var width in new[] { 800, 1280 })
+        {
+            var valid = false;
+            using var frame = MenuBarForm.RenderOffscreen(snapshot, width, scale, mode, hits =>
+            {
+                valid = hits.Count >= 9 && hits.All(hit => hit.Left >= 0 && hit.Right <= width && hit.Width > 0) &&
+                    !hits.Where((hit, index) => hits.Skip(index + 1).Any(hit.IntersectsWith)).Any();
+            });
+            if (valid) continue;
+            Console.Error.WriteLine($"FAIL: mode control overlap or missing hit at {width}px, scale {scale}, {mode}.");
+            return false;
+        }
+        return true;
+    }
 
     private static bool TrayIconCacheSelfTest()
     {
@@ -840,6 +960,14 @@ internal static class Program
         var tokenA = SystemStateProvider.BuildRenderedNotificationToken(baseline, minuteA);
         var tokenSameMinute = SystemStateProvider.BuildRenderedNotificationToken(baseline, minuteALater);
         var tokenNextMinute = SystemStateProvider.BuildRenderedNotificationToken(baseline, minuteB);
+        var hidden = baseline with { AiHidden = true };
+        var hiddenToken = SystemStateProvider.BuildRenderedNotificationToken(hidden, minuteA);
+        if (hiddenToken == tokenA ||
+            SystemStateProvider.BuildRenderedNotificationToken(hidden with { AiUsage = AiProviderUsageSnapshot.Empty }, minuteA) != hiddenToken ||
+            SystemStateProvider.BuildRenderedNotificationToken(hidden with { AiHidden = false }, minuteA) != tokenA)
+        {
+            return false;
+        }
 
         // Identical rendered state within the same minute must suppress Changed.
         if (tokenA != tokenSameMinute) return false;
@@ -986,6 +1114,15 @@ internal static class Program
 
     private static bool ProviderUsageSelfTest()
     {
+        // A completed reply with no weekly window must end the request rather
+        // than keeping the app-server alive until the 12-second timeout.
+        if (!CodexUsageReader.IsCompletedRateLimitResponse("""{"id":2,"result":{"rateLimits":null}}""") ||
+            !CodexUsageReader.IsCompletedRateLimitResponse("""{"id":2,"error":{"code":-1}}""") ||
+            CodexUsageReader.IsCompletedRateLimitResponse("""{"id":1,"result":{}}""") ||
+            CodexUsageReader.IsCompletedRateLimitResponse("""{"method":"notification"}""") ||
+            CodexUsageReader.IsCompletedRateLimitResponse("[]") ||
+            CodexUsageReader.IsCompletedRateLimitResponse("invalid"))
+            return false;
         var now = new DateTimeOffset(2026, 8, 13, 12, 0, 0, TimeSpan.Zero);
         var weeklyReset = now.AddDays(4).ToUnixTimeSeconds();
         var response = """
@@ -1185,6 +1322,7 @@ internal static class Program
         {
             return false;
         }
+        if (!ClaudeUsageRetrySelfTest()) return false;
         if (!StaggeredUsageCoordinatorSelfTest()) return false;
         if (!CoordinatorLifecycleSelfTest()) return false;
 
@@ -1263,6 +1401,37 @@ internal static class Program
         return !noResetResult.Codex.Available &&
                current.RenderedText == "60%" &&
                AiProviderUsageValue.Unavailable("test").RenderedText == "\u2014";
+    }
+
+    private static bool ClaudeUsageRetrySelfTest()
+    {
+        var tokenVersion = 0;
+        var refreshCalls = 0;
+        var fetchCalls = 0;
+        var validJson = "{\"seven_day\":{\"utilization\":19.4,\"resets_at\":\"2099-01-01T00:00:00Z\"}}";
+        var result = ClaudeUsageReader.ReadWithRefreshAsync(
+            () => Task.FromResult<(string?, bool)>((tokenVersion == 0 ? "stale-token" : "fresh-token", false)),
+            () =>
+            {
+                refreshCalls++;
+                tokenVersion++;
+                return Task.CompletedTask;
+            },
+            (token, _) =>
+            {
+                fetchCalls++;
+                return Task.FromResult(token == "stale-token"
+                    ? (System.Net.HttpStatusCode.Unauthorized, string.Empty)
+                    : (System.Net.HttpStatusCode.OK, validJson));
+            },
+            CancellationToken.None).GetAwaiter().GetResult();
+
+        var ps1 = ClaudeUsageReader.BuildRefreshStartInfo(@"C:\Apps\claude.ps1", @"C:\Cfg");
+        return result.Sample is { UsedPercent: 19 } &&
+               refreshCalls == 1 &&
+               fetchCalls == 2 &&
+               ps1.FileName == "pwsh.exe" &&
+               ps1.ArgumentList.Contains(@"C:\Apps\claude.ps1");
     }
 
     private static bool StaggeredUsageCoordinatorSelfTest()
@@ -1508,7 +1677,52 @@ internal static class Program
                normal >= leftEnd + 8 &&
                normal + groupWidth <= rightStart - 8 &&
                Math.Abs(scaled - normal * 3 / 2) <= 1 &&
-               MenuBarForm.CalculateTelemetryX(800, 620, 120, 700, 8) == 128;
+               MenuBarForm.CalculateTelemetryX(800, 620, 120, 700, 8) == 128 &&
+               AiVisibilityLayoutSelfTest();
+    }
+
+    private static bool AiVisibilityLayoutSelfTest()
+    {
+        var visible = BuildQaSnapshot([]) with { ActiveApp = "App" };
+        var providerHits = Array.Empty<TelemetryKind>();
+        using var visibleFrame = MenuBarForm.RenderOffscreen(visible, 1280, 1F,
+            inspectProviderHits: hits => providerHits = hits.ToArray());
+        if (!providerHits.SequenceEqual([TelemetryKind.Codex, TelemetryKind.Claude, TelemetryKind.Grok, TelemetryKind.Gemini]))
+        {
+            Console.Error.WriteLine("FAIL: the visible menu bar must render all four provider indicators.");
+            return false;
+        }
+
+        var hidden = visible with { AiHidden = true };
+        foreach (var width in new[] { 800, 1280 })
+        {
+            var centerRight = 0;
+            using var hiddenFrame = MenuBarForm.RenderOffscreen(hidden, width, 1F,
+                inspectHits: hits => centerRight = hits.Skip(1).Min(hit => hit.Left),
+                inspectProviderHits: hits => providerHits = hits.ToArray());
+            using var batteryFrame = MenuBarForm.RenderOffscreen(hidden with { BatteryPercent = 42 }, width, 1F);
+            using var powerFrame = MenuBarForm.RenderOffscreen(hidden with { PowerMode = PowerModeKind.Saver }, width, 1F);
+            var batteryVisible = DiffersFromHidden(batteryFrame);
+            var powerModeVisible = DiffersFromHidden(powerFrame);
+            if (providerHits.Length != 0 || !batteryVisible || !powerModeVisible)
+            {
+                Console.Error.WriteLine($"FAIL: hidden AI layout at {width}px. Provider hits={providerHits.Length}, battery={batteryVisible}, power mode={powerModeVisible}.");
+                return false;
+            }
+
+            bool DiffersFromHidden(Bitmap frame)
+            {
+                // Exclude the right-side controls, whose clock can advance between draws.
+                for (var y = 0; y < frame.Height; y++)
+                for (var x = 0; x < centerRight; x++)
+                {
+                    if (frame.GetPixel(x, y) != hiddenFrame.GetPixel(x, y)) return true;
+                }
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool OpenAiBlossomSelfTest()
@@ -1737,19 +1951,10 @@ internal static class AppLog
 {
     public static void Write(string message)
     {
-        try
-        {
-            var directory = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "MacMakeover");
-            Directory.CreateDirectory(directory);
-            File.AppendAllText(
-                Path.Combine(directory, "menu-bar.log"),
-                $"{DateTime.Now:s} {message}{Environment.NewLine}");
-        }
-        catch
-        {
-            // Diagnostics must not affect the desktop shell surface.
-        }
+        var path = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "MacMakeover",
+            "menu-bar.log");
+        RollingLog.AppendLine(path, $"{DateTime.Now:s} {message}");
     }
 }
